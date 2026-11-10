@@ -582,4 +582,70 @@ mod cancellation_tests {
         assert!(observed.load(Ordering::SeqCst));
         Ok(())
     }
+
+    #[test]
+    fn cancellation_joins_a_real_tokio_file_write_queued_on_the_blocking_pool(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Python::initialize();
+        struct OwnedDirectory(PathBuf);
+        impl Drop for OwnedDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let directory = OwnedDirectory(
+            std::env::temp_dir().join(format!("alocals3-cancel-io-test-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir(&directory.0)?;
+        let path = directory.0.join("partial");
+        let native = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)?;
+        // Drop the runtime before the directory even if an assertion fails.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        runtime.block_on(async {
+            let (occupied, waiting) = oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = occupied.send(());
+                // Dropping release on any failing test path also opens the gate.
+                let _ = gate.recv();
+            });
+            waiting.await?;
+            let (accepted, accepted_write) = oneshot::channel();
+            let (flushing, waiting_for_io) = oneshot::channel();
+            let cancellation = DownloadCancellation::new();
+            let signal = cancellation.clone();
+            let task = tokio::spawn(async move {
+                let mut file = tokio::fs::File::from_std(native);
+                file.write_all(b"accepted pending filesystem write")
+                    .await
+                    .map_err(io_error)?;
+                let _ = accepted.send(());
+                let outcome = cancellation.interrupt(std::future::pending::<()>()).await;
+                let _ = flushing.send(());
+                let outcome = finish_file_io(&mut file, outcome).await;
+                drop(file);
+                outcome
+            });
+            accepted_write.await?;
+            signal.cancel();
+            waiting_for_io.await?;
+            // write_all accepted bytes, but the only blocking thread is held.
+            // A real Tokio File must keep the cancellation pending until flush
+            // joins its queued filesystem work, rather than dropping that work.
+            assert_eq!(std::fs::metadata(&path)?.len(), 0);
+            assert!(!task.is_finished());
+            release.send(())?;
+            assert!(task.await?.is_err());
+            blocker.await?;
+            assert_eq!(std::fs::read(&path)?, b"accepted pending filesystem write");
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
+        Ok(())
+    }
 }

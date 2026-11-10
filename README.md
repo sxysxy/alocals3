@@ -577,6 +577,21 @@ bucket/key/file_path/problem. Exit status is 0 when clean and 1 when issues exis
 No records or files are repaired or removed. Pause writers for a stable audit;
 concurrent overwrites/GC can affect an online inspection.
 
+### 0.11.4: acknowledged asynchronous download cancellation
+
+For `ALocalS3ClientAsync.get_object_to_file()` and `get_object()`, awaiting a
+cancelled task now waits for the downloader to finish its current filesystem
+operations and release its handles and destination lock. Network waits are
+interrupted; it does not finish downloading the remaining object. Repeated
+cancellation preserves this cleanup and the original `CancelledError`.
+
+Resumable partials remain by default. After cancellation has been acknowledged,
+an owner may safely remove its private download directory or start a new resume.
+Keep shared destination lock files in place for cross-process coordination.
+Cancellation racing the final atomic rename can leave a complete new target;
+the guarantee is that no downloader file I/O remains after acknowledgment.
+`supports_download_cancellation_drain` identifies this client capability.
+
 File downloads now stream into a sibling partial file, pin the HEAD ETag with
 `If-Match`, resume interrupted transfers using Range, validate length and MD5 ETag,
 and atomically replace the destination on success:

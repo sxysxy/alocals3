@@ -278,6 +278,8 @@ class ALocalS3Client:
 
 
 class ALocalS3ClientAsync:
+    supports_download_cancellation_drain = True
+
     def __init__(
         self,
         base_url: str = "http://127.0.0.1:8000",
@@ -440,7 +442,7 @@ class ALocalS3ClientAsync:
         )
 
     async def get_object(self, bucket: str, key: str, output_path: Path) -> None:
-        await self._client.get_object_to_file(bucket, key, str(output_path), None)
+        await self.get_object_to_file(bucket, key, output_path)
 
     async def head_object(self, bucket: str, key: str) -> dict[str, str]:
         """Return lowercase HTTP response headers without downloading the object.
@@ -467,8 +469,34 @@ class ALocalS3ClientAsync:
         resume: bool = True,
         max_retries: int = 3,
     ) -> dict:
-        """Stream to a partial file, resume the same ETag and replace on success."""
-        return await self._client.get_object_to_file(bucket, key, str(output_path), range_header, resume, max_retries)
+        """Download with resume; cancellation waits for owned file I/O to stop.
+
+        Network waits are interrupted without completing the remaining object.
+        Resumable files remain, but after CancelledError the downloader no longer
+        owns their file handles or lock, so callers may resume or remove them.
+        """
+        cancellation = self._client.download_cancellation()
+        operation = asyncio.ensure_future(self._client.get_object_to_file(
+            bucket, key, str(output_path), range_header, resume, max_retries, cancellation,
+        ))
+        try:
+            return await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            cancellation.cancel()
+            # Keep the native future alive until its cooperative cancellation
+            # has flushed pending filesystem operations and dropped ownership.
+            while not operation.done():
+                try:
+                    await asyncio.shield(operation)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            try:
+                operation.result()
+            except (Exception, asyncio.CancelledError):
+                pass
+            raise
 
     async def delete_object(self, bucket: str, key: str) -> None:
         await self._client.delete_object(bucket, key)

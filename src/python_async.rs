@@ -31,6 +31,18 @@ pub(super) struct RustHttpClientAsync {
 }
 
 #[pyclass]
+pub(super) struct RustDownloadCancellation {
+    state: super::download::DownloadCancellation,
+}
+
+#[pymethods]
+impl RustDownloadCancellation {
+    fn cancel(&self) {
+        self.state.cancel();
+    }
+}
+
+#[pyclass]
 pub(super) struct RustObjectReaderAsync {
     state: Arc<Mutex<AsyncReaderState>>,
     headers: HashMap<String, String>,
@@ -451,7 +463,13 @@ impl RustHttpClientAsync {
         })
     }
 
-    #[pyo3(signature = (bucket, key, output_path, range_header=None, resume=true, max_retries=3))]
+    fn download_cancellation(&self) -> RustDownloadCancellation {
+        RustDownloadCancellation {
+            state: super::download::DownloadCancellation::new(),
+        }
+    }
+
+    #[pyo3(signature = (bucket, key, output_path, range_header=None, resume=true, max_retries=3, cancellation=None))]
     fn get_object_to_file<'py>(
         &self,
         py: Python<'py>,
@@ -461,19 +479,38 @@ impl RustHttpClientAsync {
         range_header: Option<&str>,
         resume: bool,
         max_retries: u32,
+        cancellation: Option<PyRef<'_, RustDownloadCancellation>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.stream_client.clone();
         let url = self.inner.url(&object_path(bucket, key));
         let output = PathBuf::from(output_path);
         let range = range_header.map(str::to_owned);
+        let cancellation = match cancellation {
+            Some(value) => value.state.clone(),
+            None => super::download::DownloadCancellation::new(),
+        };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let headers = match range {
                 Some(range) => {
-                    super::download::asynchronous_range(&client, &url, &output, &range).await?
+                    super::download::asynchronous_range(
+                        &client,
+                        &url,
+                        &output,
+                        &range,
+                        cancellation,
+                    )
+                    .await?
                 }
                 None => {
-                    super::download::asynchronous(&client, &url, &output, resume, max_retries)
-                        .await?
+                    super::download::asynchronous(
+                        &client,
+                        &url,
+                        &output,
+                        resume,
+                        max_retries,
+                        cancellation,
+                    )
+                    .await?
                 }
             };
             Ok(headers_to_map(&headers))

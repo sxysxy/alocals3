@@ -6,10 +6,65 @@ use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
+    future::Future,
     io::{Read, Write},
     path::{Path, PathBuf},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::watch;
+
+/// Cooperative cancellation lets an acknowledged download drain file I/O.
+/// Dropping a Tokio file future can leave its blocking filesystem operation
+/// running, so only network waits are interruptible; file operations finish.
+#[derive(Clone)]
+pub(super) struct DownloadCancellation {
+    signal: watch::Sender<bool>,
+}
+
+impl DownloadCancellation {
+    pub(super) fn new() -> Self {
+        let (signal, _) = watch::channel(false);
+        Self { signal }
+    }
+
+    pub(super) fn cancel(&self) {
+        self.signal.send_replace(true);
+    }
+
+    fn check(&self) -> PyResult<()> {
+        if *self.signal.borrow() {
+            Err(error("download cancelled"))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn interrupt<T>(&self, operation: impl Future<Output = T>) -> PyResult<T> {
+        let mut receiver = self.signal.subscribe();
+        self.check()?;
+        tokio::select! {
+            biased;
+            _ = receiver.changed() => Err(error("download cancelled")),
+            result = operation => Ok(result),
+        }
+    }
+}
+
+async fn finish_file_io<T>(
+    file: &mut (impl AsyncWrite + Unpin),
+    outcome: PyResult<T>,
+) -> PyResult<T> {
+    // Always join buffered filesystem operations, preserving the original
+    // transfer failure if flushing reports a secondary error.
+    let flushed = file.flush().await.map_err(io_error);
+    match outcome {
+        Ok(value) => {
+            flushed?;
+            Ok(value)
+        }
+        Err(error) => Err(error),
+    }
+}
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Identity {
@@ -227,16 +282,23 @@ pub(super) async fn asynchronous(
     output: &Path,
     resume: bool,
     max_retries: u32,
+    cancellation: DownloadCancellation,
 ) -> PyResult<HeaderMap> {
+    cancellation.check()?;
     let partial = Partial::open(output)?;
-    let head = client.head(url).send().await.map_err(http_error)?;
+    let head = cancellation
+        .interrupt(client.head(url).send())
+        .await?
+        .map_err(http_error)?;
     if !head.status().is_success() {
         return Err(http_status_error(head.status().as_u16()));
     }
     let headers = head.headers().clone();
     let id = identity(url, &headers)?;
+    cancellation.check()?;
     let mut offset = partial.prepare(&id, resume)?;
     for attempt in 0..=max_retries {
+        cancellation.check()?;
         if offset == id.size {
             break;
         }
@@ -244,17 +306,24 @@ pub(super) async fn asynchronous(
         if offset > 0 {
             request = request.header("range", format!("bytes={offset}-"));
         }
-        let mut response = match request.send().await {
+        let mut response = match cancellation.interrupt(request.send()).await? {
             Ok(r) => r,
             Err(_) if attempt < max_retries => {
-                tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt as u64 + 1)))
-                    .await;
+                cancellation
+                    .interrupt(tokio::time::sleep(std::time::Duration::from_millis(
+                        100 * (attempt as u64 + 1),
+                    )))
+                    .await?;
                 continue;
             }
             Err(e) => return Err(http_error(e)),
         };
         if response.status().is_server_error() && attempt < max_retries {
-            tokio::time::sleep(std::time::Duration::from_millis(100 * (attempt as u64 + 1))).await;
+            cancellation
+                .interrupt(tokio::time::sleep(std::time::Duration::from_millis(
+                    100 * (attempt as u64 + 1),
+                )))
+                .await?;
             continue;
         }
         check_response(response.status(), response.headers(), &id, offset)?;
@@ -263,18 +332,28 @@ pub(super) async fn asynchronous(
             .open(&partial.path)
             .await
             .map_err(io_error)?;
-        loop {
-            match response.chunk().await {
-                Ok(None) => break,
-                Ok(Some(bytes)) => {
-                    file.write_all(&bytes).await.map_err(io_error)?;
-                    offset += bytes.len() as u64;
+        let outcome: PyResult<()> = async {
+            loop {
+                match cancellation.interrupt(response.chunk()).await? {
+                    Ok(None) => break,
+                    Ok(Some(bytes)) => {
+                        file.write_all(&bytes).await.map_err(io_error)?;
+                        offset += bytes.len() as u64;
+                        cancellation.check()?;
+                    }
+                    Err(e) if attempt == max_retries => return Err(http_error(e)),
+                    Err(_) => break,
                 }
-                Err(e) if attempt == max_retries => return Err(http_error(e)),
-                Err(_) => break,
             }
+            Ok(())
         }
+        .await;
+        // A successful write_all can leave a buffered Tokio write outstanding.
+        // Drain it on every exit, including network errors and cancellation.
+        finish_file_io(&mut file, outcome).await?;
+        cancellation.check()?;
         file.sync_all().await.map_err(io_error)?;
+        cancellation.check()?;
         if offset == id.size {
             break;
         }
@@ -282,6 +361,7 @@ pub(super) async fn asynchronous(
     if offset != id.size {
         return Err(error("download incomplete; partial retained"));
     }
+    cancellation.check()?;
     let mut file = tokio::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -290,16 +370,24 @@ pub(super) async fn asynchronous(
         .map_err(io_error)?;
     let mut md5 = md5::Context::new();
     let mut buffer = vec![0; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buffer).await.map_err(io_error)?;
-        if n == 0 {
-            break;
+    let verified: PyResult<()> = async {
+        loop {
+            cancellation.check()?;
+            let n = file.read(&mut buffer).await.map_err(io_error)?;
+            if n == 0 {
+                break;
+            }
+            md5.consume(&buffer[..n]);
         }
-        md5.consume(&buffer[..n]);
+        validate_digest(&id, md5.compute())?;
+        file.sync_all().await.map_err(io_error)?;
+        Ok(())
     }
-    validate_digest(&id, md5.compute())?;
-    file.sync_all().await.map_err(io_error)?;
+    .await;
+    let verified = finish_file_io(&mut file, verified).await;
     drop(file);
+    verified?;
+    cancellation.check()?;
     partial.finish(output)?;
     Ok(headers)
 }
@@ -336,14 +424,14 @@ pub(super) async fn asynchronous_range(
     url: &str,
     output: &Path,
     range: &str,
+    cancellation: DownloadCancellation,
 ) -> PyResult<HeaderMap> {
+    cancellation.check()?;
     let partial = Partial::open(output)?;
     let _ = std::fs::remove_file(&partial.state);
-    let mut response = client
-        .get(url)
-        .header("range", range)
-        .send()
-        .await
+    let mut response = cancellation
+        .interrupt(client.get(url).header("range", range).send())
+        .await?
         .map_err(http_error)?;
     if !response.status().is_success() {
         return Err(http_status_error(response.status().as_u16()));
@@ -355,11 +443,143 @@ pub(super) async fn asynchronous_range(
     let mut file = tokio::fs::File::create(&partial.path)
         .await
         .map_err(io_error)?;
-    while let Some(bytes) = response.chunk().await.map_err(http_error)? {
-        file.write_all(&bytes).await.map_err(io_error)?;
+    let outcome: PyResult<()> = async {
+        while let Some(bytes) = cancellation
+            .interrupt(response.chunk())
+            .await?
+            .map_err(http_error)?
+        {
+            file.write_all(&bytes).await.map_err(io_error)?;
+            cancellation.check()?;
+        }
+        file.sync_all().await.map_err(io_error)?;
+        Ok(())
     }
-    file.sync_all().await.map_err(io_error)?;
+    .await;
+    let outcome = finish_file_io(&mut file, outcome).await;
     drop(file);
+    outcome?;
+    cancellation.check()?;
     partial.finish(output)?;
     Ok(headers)
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use pyo3::Python;
+    use std::{
+        io,
+        pin::Pin,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        task::{Context, Poll},
+    };
+    use tokio::sync::oneshot;
+
+    struct BufferedFile {
+        entered: Option<oneshot::Sender<()>>,
+        completion: Option<oneshot::Receiver<()>>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl Drop for BufferedFile {
+        fn drop(&mut self) {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl AsyncWrite for BufferedFile {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            // Like Tokio's buffered file, write_all has accepted the bytes
+            // while the actual filesystem operation still needs flushing.
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if let Some(entered) = self.entered.take() {
+                let _ = entered.send(());
+            }
+            if let Some(completion) = self.completion.as_mut() {
+                match Pin::new(completion).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(_)) => {
+                        return Poll::Ready(Err(io::Error::other("controlled flush failure")))
+                    }
+                    Poll::Ready(Ok(())) => self.completion = None,
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_waits_for_flush_and_file_drop(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Python::initialize();
+        let (entered, waiting) = oneshot::channel();
+        let (finish, completion) = oneshot::channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let observed = closed.clone();
+        let task = tokio::spawn(async move {
+            let mut file = BufferedFile {
+                entered: Some(entered),
+                completion: Some(completion),
+                closed,
+            };
+            file.write_all(b"accepted but not yet flushed")
+                .await
+                .map_err(io_error)?;
+            let result: PyResult<()> =
+                finish_file_io(&mut file, Err(error("download cancelled"))).await;
+            drop(file);
+            result
+        });
+        waiting.await?;
+        assert!(!task.is_finished());
+        assert!(!observed.load(Ordering::SeqCst));
+        assert!(finish.send(()).is_ok());
+        assert!(task.await?.is_err());
+        assert!(observed.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_verification_waits_for_current_io(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Python::initialize();
+        let (entered, waiting) = oneshot::channel();
+        let (finish, completion) = oneshot::channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let observed = closed.clone();
+        let cancellation = DownloadCancellation::new();
+        let signal = cancellation.clone();
+        let task = tokio::spawn(async move {
+            let mut file = BufferedFile {
+                entered: Some(entered),
+                completion: Some(completion),
+                closed,
+            };
+            let result = finish_file_io(&mut file, Ok(())).await;
+            drop(file);
+            result?;
+            cancellation.check()
+        });
+        waiting.await?;
+        signal.cancel();
+        assert!(!task.is_finished());
+        assert!(!observed.load(Ordering::SeqCst));
+        assert!(finish.send(()).is_ok());
+        assert!(task.await?.is_err());
+        assert!(observed.load(Ordering::SeqCst));
+        Ok(())
+    }
 }

@@ -15,7 +15,9 @@ use uuid::Uuid;
 
 mod download;
 mod python_async;
-use python_async::{RustHttpClientAsync, RustObjectReaderAsync, RustObjectWriterAsync};
+use python_async::{
+    RustDownloadCancellation, RustHttpClientAsync, RustObjectReaderAsync, RustObjectWriterAsync,
+};
 
 const ERR_PREFIX: &str = "ALOCALS3_STORAGE_ERROR:";
 const SQLITE_POOL_SIZE: usize = 16;
@@ -1034,6 +1036,7 @@ fn _alocals3_native(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RustObjectReader>()?;
     m.add_class::<RustObjectWriter>()?;
     m.add_class::<RustHttpClientAsync>()?;
+    m.add_class::<RustDownloadCancellation>()?;
     m.add_class::<RustObjectReaderAsync>()?;
     m.add_class::<RustObjectWriterAsync>()?;
     Ok(())

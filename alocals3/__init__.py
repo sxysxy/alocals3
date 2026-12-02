@@ -1,4 +1,4 @@
-__version__ = "0.11.4"
+__version__ = "0.12.0"
 
 __all__ = ["ALocalS3Client", "ALocalS3ClientAsync", "__version__"]
 

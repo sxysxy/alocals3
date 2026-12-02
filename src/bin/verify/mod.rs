@@ -61,16 +61,13 @@ pub(super) async fn run(storage: &Storage, full: bool) -> ApiResult<Report> {
     let mut after = 0_i64;
     loop {
         let rows: Vec<(i64, String, String, String, i64, String)> = database!(storage, pool, {
-            sqlx::query(
+            sqlx::query_as(
                 "SELECT o.id, b.name, o.key, o.file_path, o.size, o.etag FROM objects o
                 JOIN buckets b ON b.id = o.bucket_id WHERE o.id > $1 ORDER BY o.id LIMIT 256",
             )
             .bind(after)
             .fetch_all(pool)
             .await?
-            .into_iter()
-            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
-            .collect()
         });
         if rows.is_empty() {
             break;

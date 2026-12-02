@@ -1,5 +1,6 @@
 //! Resumable downloads keep a version-bound partial next to the destination.
 //! A filesystem lock prevents two processes from writing the same partial.
+use super::python_auth::{AsyncAuth, BlockingAuth};
 use super::{http_error, http_status_error, io_error};
 use pyo3::{exceptions::PyRuntimeError, PyResult};
 use reqwest::header::HeaderMap;
@@ -194,13 +195,14 @@ fn validate_digest(id: &Identity, digest: md5::Digest) -> PyResult<()> {
 
 pub(super) fn blocking(
     client: &reqwest::blocking::Client,
+    auth: &BlockingAuth,
     url: &str,
     output: &Path,
     resume: bool,
     max_retries: u32,
 ) -> PyResult<HeaderMap> {
     let partial = Partial::open(output)?;
-    let head = client.head(url).send().map_err(http_error)?;
+    let head = auth.send(client.head(url))?;
     if !head.status().is_success() {
         return Err(http_status_error(head.status().as_u16()));
     }
@@ -215,7 +217,8 @@ pub(super) fn blocking(
         if offset > 0 {
             request = request.header("range", format!("bytes={offset}-"));
         }
-        let response = request.send();
+        let (sender, request) = auth.prepare(request)?;
+        let response = sender.execute(request);
         let mut response = match response {
             Ok(r) => r,
             Err(e) if attempt < max_retries => {
@@ -278,6 +281,7 @@ pub(super) fn blocking(
 
 pub(super) async fn asynchronous(
     client: &reqwest::Client,
+    auth: &AsyncAuth,
     url: &str,
     output: &Path,
     resume: bool,
@@ -287,9 +291,8 @@ pub(super) async fn asynchronous(
     cancellation.check()?;
     let partial = Partial::open(output)?;
     let head = cancellation
-        .interrupt(client.head(url).send())
-        .await?
-        .map_err(http_error)?;
+        .interrupt(auth.send(client.head(url)))
+        .await??;
     if !head.status().is_success() {
         return Err(http_status_error(head.status().as_u16()));
     }
@@ -306,7 +309,8 @@ pub(super) async fn asynchronous(
         if offset > 0 {
             request = request.header("range", format!("bytes={offset}-"));
         }
-        let mut response = match cancellation.interrupt(request.send()).await? {
+        let (sender, request) = cancellation.interrupt(auth.prepare(request)).await??;
+        let mut response = match cancellation.interrupt(sender.execute(request)).await? {
             Ok(r) => r,
             Err(_) if attempt < max_retries => {
                 cancellation
@@ -394,17 +398,14 @@ pub(super) async fn asynchronous(
 
 pub(super) fn blocking_range(
     client: &reqwest::blocking::Client,
+    auth: &BlockingAuth,
     url: &str,
     output: &Path,
     range: &str,
 ) -> PyResult<HeaderMap> {
     let partial = Partial::open(output)?;
     let _ = std::fs::remove_file(&partial.state);
-    let mut response = client
-        .get(url)
-        .header("range", range)
-        .send()
-        .map_err(http_error)?;
+    let mut response = auth.send(client.get(url).header("range", range))?;
     if !response.status().is_success() {
         return Err(http_status_error(response.status().as_u16()));
     }
@@ -421,6 +422,7 @@ pub(super) fn blocking_range(
 }
 pub(super) async fn asynchronous_range(
     client: &reqwest::Client,
+    auth: &AsyncAuth,
     url: &str,
     output: &Path,
     range: &str,
@@ -430,9 +432,8 @@ pub(super) async fn asynchronous_range(
     let partial = Partial::open(output)?;
     let _ = std::fs::remove_file(&partial.state);
     let mut response = cancellation
-        .interrupt(client.get(url).header("range", range).send())
-        .await?
-        .map_err(http_error)?;
+        .interrupt(auth.send(client.get(url).header("range", range)))
+        .await??;
     if !response.status().is_success() {
         return Err(http_status_error(response.status().as_u16()));
     }

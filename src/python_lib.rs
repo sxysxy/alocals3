@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 mod download;
 mod python_async;
+mod python_auth;
 use python_async::{
     RustDownloadCancellation, RustHttpClientAsync, RustObjectReaderAsync, RustObjectWriterAsync,
 };
@@ -35,6 +36,7 @@ struct RustHttpClient {
     base_url: String,
     client: reqwest::blocking::Client,
     stream_client: reqwest::blocking::Client,
+    auth: python_auth::BlockingAuth,
 }
 
 #[pyclass]
@@ -47,6 +49,7 @@ struct RustObjectReader {
 #[pyclass]
 struct RustObjectWriter {
     client: reqwest::blocking::Client,
+    auth: python_auth::BlockingAuth,
     url: String,
     content_type: Option<String>,
     temp_path: PathBuf,
@@ -67,27 +70,16 @@ impl RustHttpClient {
         service_token: Option<&str>,
     ) -> PyResult<Self> {
         let timeout = std::time::Duration::from_secs_f64(timeout.max(0.001));
-        let resolved_service_token = service_token
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                std::env::var("ALOCALS3_SERVICE_TOKEN")
-                    .ok()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-            });
-        let mut default_headers = reqwest::header::HeaderMap::new();
-        if let Some(token) = resolved_service_token {
-            let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-                .map_err(|_| PyValueError::new_err("invalid alocals3 service token"))?;
-            default_headers.insert(reqwest::header::AUTHORIZATION, value);
-        }
+        let sts = python_auth::ServiceAuth::from_env(base_url)?;
+        let default_headers = python_auth::legacy_headers(service_token, sts.is_some())?;
         let mut builder = reqwest::blocking::Client::builder()
             .timeout(timeout)
             .default_headers(default_headers.clone());
         if disable_proxy {
             builder = builder.no_proxy();
+        }
+        if sts.is_some() {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
         }
         let client = builder.build().map_err(http_error)?;
         let mut stream_builder = reqwest::blocking::Client::builder()
@@ -96,11 +88,16 @@ impl RustHttpClient {
         if disable_proxy {
             stream_builder = stream_builder.no_proxy();
         }
+        if sts.is_some() {
+            stream_builder = stream_builder.redirect(reqwest::redirect::Policy::none());
+        }
         let stream_client = stream_builder.build().map_err(http_error)?;
+        let auth = python_auth::BlockingAuth::new(sts, client.clone());
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             client,
             stream_client,
+            auth,
         })
     }
 
@@ -354,7 +351,7 @@ impl RustHttpClient {
         if let Some(range_header) = range_header {
             request = request.header(reqwest::header::RANGE, range_header);
         }
-        let response = request.send().map_err(http_error)?;
+        let response = self.auth.send(request)?;
         let status = response.status();
         if !status.is_success() {
             return Err(http_status_error(status.as_u16()));
@@ -378,7 +375,7 @@ impl RustHttpClient {
         if let Some(range_header) = range_header {
             request = request.header(reqwest::header::RANGE, range_header);
         }
-        let response = request.send().map_err(http_error)?;
+        let response = self.auth.send(request)?;
         let status = response.status();
         if !status.is_success() {
             return Err(http_status_error(status.as_u16()));
@@ -403,6 +400,7 @@ impl RustHttpClient {
         let file = File::create(&temp_path).map_err(io_error)?;
         Ok(RustObjectWriter {
             client: self.stream_client.clone(),
+            auth: self.auth.clone(),
             url: self.url(&object_path(bucket, key)),
             content_type: content_type.map(str::to_string),
             temp_path,
@@ -427,12 +425,14 @@ impl RustHttpClient {
         let headers = py.detach(|| match range_header {
             Some(range) => download::blocking_range(
                 &self.stream_client,
+                &self.auth,
                 &self.url(&object_path(bucket, key)),
                 Path::new(output_path),
                 range,
             ),
             None => download::blocking(
                 &self.stream_client,
+                &self.auth,
                 &self.url(&object_path(bucket, key)),
                 Path::new(output_path),
                 resume,
@@ -449,12 +449,11 @@ impl RustHttpClient {
         key: &str,
         range_header: &str,
     ) -> PyResult<Py<PyAny>> {
-        let response = self
+        let request = self
             .client
             .get(self.url(&object_path(bucket, key)))
-            .header(reqwest::header::RANGE, range_header)
-            .send()
-            .map_err(http_error)?;
+            .header(reqwest::header::RANGE, range_header);
+        let response = self.auth.send(request)?;
         let status = response.status();
         if !status.is_success() {
             return Err(http_status_error(status.as_u16()));
@@ -518,7 +517,7 @@ impl RustHttpClient {
     }
 
     fn request_json(&self, request: reqwest::blocking::RequestBuilder) -> PyResult<String> {
-        let response = request.send().map_err(http_error)?;
+        let response = self.auth.send(request)?;
         let status = response.status();
         if !status.is_success() {
             return Err(http_status_error(status.as_u16()));
@@ -527,7 +526,7 @@ impl RustHttpClient {
     }
 
     fn request_empty(&self, request: reqwest::blocking::RequestBuilder) -> PyResult<()> {
-        let response = request.send().map_err(http_error)?;
+        let response = self.auth.send(request)?;
         let status = response.status();
         if !status.is_success() {
             return Err(http_status_error(status.as_u16()));
@@ -652,6 +651,7 @@ impl RustObjectWriter {
         let client = self.client.clone();
         let url = self.url.clone();
         let content_type = self.content_type.clone();
+        let auth = &self.auth;
         let result = py.detach(move || -> Result<String, PyErr> {
             let len = fs::metadata(&temp_path).map_err(io_error)?.len();
             let file = File::open(&temp_path).map_err(io_error)?;
@@ -662,7 +662,7 @@ impl RustObjectWriter {
             if let Some(content_type) = content_type {
                 request = request.header(reqwest::header::CONTENT_TYPE, content_type);
             }
-            let response = request.send().map_err(http_error)?;
+            let response = auth.send(request)?;
             let status = response.status();
             if !status.is_success() {
                 return Err(http_status_error(status.as_u16()));

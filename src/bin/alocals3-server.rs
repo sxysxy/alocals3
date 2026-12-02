@@ -24,8 +24,9 @@ macro_rules! publish_object {
     ($tx:expr, $id:expr, $key:expr, $path:expr, $info:expr, $conditions:expr) => {{
         let old = sqlx::query("SELECT etag, file_path FROM objects WHERE bucket_id = $1 AND key = $2")
             .bind($id).bind($key).fetch_optional(&mut *$tx).await?;
-        let etag = old.as_ref().map(|r| r.get::<String, _>(0));
+        let etag = old.as_ref().map(|row| row.try_get::<String, _>(0)).transpose()?;
         $conditions.check(etag.as_deref())?;
+        let retired_path = old.as_ref().map(|row| row.try_get::<String, _>(1)).transpose()?;
         let metadata = serde_json::to_string(&$info.metadata)
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         sqlx::query("INSERT INTO objects (bucket_id, key, file_path, size, content_type, etag, updated_at, created_at, metadata)
@@ -35,7 +36,7 @@ macro_rules! publish_object {
             updated_at = EXCLUDED.updated_at, metadata = EXCLUDED.metadata")
             .bind($id).bind($key).bind($path).bind($info.size).bind(&$info.content_type)
             .bind(&$info.etag).bind(&$info.updated_at).bind(metadata).execute(&mut *$tx).await?;
-        (old.is_none(), old.map(|r| r.get::<String, _>(1)).filter(|p| p != $path))
+        (old.is_none(), retired_path.filter(|path| path != $path))
     }};
 }
 
@@ -81,6 +82,7 @@ mod lifecycle;
 mod monitor;
 mod multipart;
 mod operations;
+mod sts;
 mod verify;
 
 use axum::body::Body;
@@ -190,6 +192,7 @@ struct Args {
     gc_grace_secs: u64,
     #[arg(long, env = "ALOCALS3_GC_START_DELAY_SECS", default_value_t = 30)]
     gc_start_delay_secs: u64,
+    /// Require legacy credentials and keep the legacy routes when STS is configured.
     #[arg(
         long,
         env = "ALOCALS3_AUTH_ENABLED",
@@ -210,6 +213,9 @@ struct Args {
         default_value = "alocals3-auth-cookie"
     )]
     object_auth_cookie: String,
+    /// JSON configuration enabling AWS-compatible STS and path-style S3.
+    #[arg(long, env = "ALOCALS3_STS_CONFIG")]
+    sts_config: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -218,6 +224,7 @@ struct AppState {
     storage: Arc<Storage>,
     gc: Option<Arc<GarbageCollector>>,
     auth: Arc<AuthConfig>,
+    sts: Option<Arc<sts::Config>>,
     max_upload_size: usize,
     upload_semaphore: Arc<Semaphore>,
     capacity: Arc<capacity::Capacity>,
@@ -336,23 +343,23 @@ impl Drop for StagedUpload {
 }
 
 struct TempFileGuard {
-    path: Option<PathBuf>,
+    path: PathBuf,
 }
 
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self { path }
     }
 
     fn into_path(mut self) -> PathBuf {
-        self.path.take().expect("temporary upload path is present")
+        std::mem::take(&mut self.path)
     }
 }
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
@@ -398,6 +405,14 @@ impl ApiError {
         }
     }
 }
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.status, self.detail)
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 impl From<http::header::InvalidHeaderValue> for ApiError {
     fn from(err: http::header::InvalidHeaderValue) -> Self {
@@ -708,18 +723,34 @@ async fn request_authorization(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    if !state.auth.enabled {
+    if !state.auth.enabled && state.sts.is_none() {
         return next.run(request).await;
     }
     let path = request.uri().path();
     if path.starts_with("/s3") || path == "/metrics" {
-        if !state.auth.service_token.is_empty()
-            && !bearer_token(request.headers())
-                .map(|value| constant_time_equal(value, &state.auth.service_token))
-                .unwrap_or(false)
+        if state.auth.enabled
+            && bearer_token(request.headers())
+                .is_some_and(|value| constant_time_equal(value, &state.auth.service_token))
         {
-            return unauthorized_response("Invalid alocals3 service credential");
+            return next.run(request).await;
         }
+        let (parts, body) = request.into_parts();
+        if state
+            .sts
+            .as_ref()
+            .is_some_and(|config| config.authorize_internal_service(&parts))
+        {
+            return next.run(Request::from_parts(parts, body)).await;
+        }
+        return if state.auth.enabled {
+            unauthorized_response("Invalid alocals3 service credential")
+        } else {
+            (
+                StatusCode::FORBIDDEN,
+                "A signed internal STS service session is required",
+            )
+                .into_response()
+        };
     } else if path.starts_with("/api/object/") {
         if state.auth.user_auth_secret.is_empty() {
             return (
@@ -760,6 +791,16 @@ async fn main() -> anyhow::Result<()> {
     if args.auth_enabled && args.user_auth_secret.trim().is_empty() {
         anyhow::bail!("--user-auth-secret is required when --auth-enabled=true");
     }
+    let sts = args
+        .sts_config
+        .as_deref()
+        .map(sts::Config::load)
+        .transpose()?;
+    let legacy_routes_enabled = sts.is_none() || args.auth_enabled;
+    let service_routes_enabled = legacy_routes_enabled
+        || sts
+            .as_ref()
+            .is_some_and(sts::Config::enables_internal_service);
     init_logging(&args.log_level)?;
     tracing::info!(
         host = %args.host,
@@ -773,6 +814,9 @@ async fn main() -> anyhow::Result<()> {
         gc_grace_secs = args.gc_grace_secs,
         gc_start_delay_secs = args.gc_start_delay_secs,
         auth_enabled = args.auth_enabled,
+        legacy_routes_enabled,
+        service_routes_enabled,
+        sts_enabled = sts.is_some(),
         "starting alocals3 server"
     );
     let storage = Arc::new(Storage::connect(&args.database_url, args.storage_root).await?);
@@ -808,6 +852,7 @@ async fn main() -> anyhow::Result<()> {
         health_system: args.health_system,
         storage,
         gc,
+        sts: sts.map(Arc::new),
         auth: Arc::new(AuthConfig {
             enabled: args.auth_enabled,
             service_token: args.service_token,
@@ -827,10 +872,40 @@ async fn main() -> anyhow::Result<()> {
         state.clone(),
         Duration::from_secs(args.metrics_interval_secs.max(1)),
     );
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/healthz", get(health))
-        .route("/readyz", get(monitor::ready))
-        .route("/metrics", get(monitor::metrics))
+        .route("/readyz", get(monitor::ready));
+    if service_routes_enabled {
+        app = internal_routes(app);
+    }
+    if legacy_routes_enabled {
+        app = app.route(
+            "/api/object/:bucket/*key",
+            get(get_public_object).head(head_public_object),
+        );
+    }
+    if service_routes_enabled {
+        app = app.layer(from_fn_with_state(state.clone(), request_authorization));
+    }
+    if state.sts.is_some() {
+        // The AWS fallback always authenticates with SigV4 and cannot dispatch
+        // to legacy handlers, even when both sets of routes are registered.
+        app = app.fallback(sts::route);
+    }
+    let app = app
+        .layer(from_fn(request_logging))
+        .layer(from_fn_with_state(state.clone(), monitor::middleware))
+        .with_state(state);
+
+    let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(%addr, "alocals3 server listening");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn internal_routes(app: Router<AppState>) -> Router<AppState> {
+    app.route("/metrics", get(monitor::metrics))
         .route("/s3-admin/stats", get(monitor::stats))
         .route(
             "/s3-admin/:bucket/usage",
@@ -885,20 +960,6 @@ async fn main() -> anyhow::Result<()> {
                 .head(head_object)
                 .delete(delete_object),
         )
-        .route(
-            "/api/object/:bucket/*key",
-            get(get_public_object).head(head_public_object),
-        )
-        .layer(from_fn_with_state(state.clone(), request_authorization))
-        .layer(from_fn(request_logging))
-        .layer(from_fn_with_state(state.clone(), monitor::middleware))
-        .with_state(state);
-
-    let addr: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "alocals3 server listening");
-    axum::serve(listener, app).await?;
-    Ok(())
 }
 
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -1415,32 +1476,15 @@ impl Storage {
     }
 
     async fn list_buckets(&self) -> ApiResult<Vec<BucketInfo>> {
-        match self {
-            Self::Sqlite { pool, .. } => {
-                let rows = sqlx::query("SELECT name, created_at FROM buckets ORDER BY name ASC")
-                    .fetch_all(pool)
-                    .await?;
-                Ok(rows
-                    .into_iter()
-                    .map(|row| BucketInfo {
-                        name: row.get(0),
-                        created_at: row.get(1),
-                    })
-                    .collect())
-            }
-            Self::Postgres { pool, .. } => {
-                let rows = sqlx::query("SELECT name, created_at FROM buckets ORDER BY name ASC")
-                    .fetch_all(pool)
-                    .await?;
-                Ok(rows
-                    .into_iter()
-                    .map(|row| BucketInfo {
-                        name: row.get(0),
-                        created_at: row.get(1),
-                    })
-                    .collect())
-            }
-        }
+        database!(self, pool, {
+            let rows = sqlx::query_as("SELECT name, created_at FROM buckets ORDER BY name ASC")
+                .fetch_all(pool)
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|(name, created_at)| BucketInfo { name, created_at })
+                .collect())
+        })
     }
 
     async fn create_bucket(&self, bucket: &str) -> ApiResult<BucketInfo> {
@@ -1483,11 +1527,11 @@ impl Storage {
         database!(self, pool, {
             let mut tx = pool.begin().await?;
             lock_bucket!(tx, bucket_row.id);
-            let count: i64 = sqlx::query("SELECT COUNT(*) FROM objects WHERE bucket_id = $1")
-                .bind(bucket_row.id)
-                .fetch_one(&mut *tx)
-                .await?
-                .get(0);
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM objects WHERE bucket_id = $1")
+                    .bind(bucket_row.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
             if count > 0 {
                 return Err(ApiError::new(StatusCode::CONFLICT, "Bucket is not empty"));
             }
@@ -1556,12 +1600,18 @@ impl Storage {
                     continue;
                 }
                 if contents.len() + common_prefixes.len() >= max_keys as usize {
-                    next_token = Some(cursor.encode());
+                    next_token = Some(cursor.encode()?);
                     exhausted = true;
                     break;
                 }
+                let suffix = row.key.strip_prefix(prefix).ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Stored key is outside the listing prefix",
+                    )
+                })?;
                 if let Some(pos) = (!delimiter.is_empty())
-                    .then(|| row.key[prefix.len()..].find(delimiter))
+                    .then(|| suffix.find(delimiter))
                     .flatten()
                 {
                     let cp = row.key[..prefix.len() + pos + delimiter.len()].to_owned();
@@ -1626,18 +1676,19 @@ impl Storage {
                 .bind(limit)
                 .fetch_all(pool)
                 .await?;
-            Ok(rows
-                .into_iter()
-                .map(|row| ObjectRow {
-                    key: row.get(0),
-                    file_path: row.get(1),
-                    size: row.get(2),
-                    content_type: row.get(3),
-                    etag: row.get(4),
-                    updated_at: row.get(5),
-                    metadata: metadata_from_json(row.get(6)),
+            rows.into_iter()
+                .map(|row| {
+                    Ok(ObjectRow {
+                        key: row.try_get(0)?,
+                        file_path: row.try_get(1)?,
+                        size: row.try_get(2)?,
+                        content_type: row.try_get(3)?,
+                        etag: row.try_get(4)?,
+                        updated_at: row.try_get(5)?,
+                        metadata: metadata_from_json(row.try_get(6)?),
+                    })
                 })
-                .collect())
+                .collect()
         })
     }
 
@@ -1760,13 +1811,13 @@ impl Storage {
             ] {
                 lock_bucket!(tx, id);
             }
-            let previous =
-                sqlx::query("SELECT file_path FROM objects WHERE bucket_id = $1 AND key = $2")
-                    .bind(destination_bucket_row.id)
-                    .bind(&destination_key)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .map(|r| r.get::<String, _>(0));
+            let previous: Option<String> = sqlx::query_scalar(
+                "SELECT file_path FROM objects WHERE bucket_id = $1 AND key = $2",
+            )
+            .bind(destination_bucket_row.id)
+            .bind(&destination_key)
+            .fetch_optional(&mut *tx)
+            .await?;
             let row = sqlx::query("INSERT INTO objects
                 (bucket_id, key, file_path, size, content_type, etag, updated_at, created_at, metadata)
                 SELECT $3, $4, file_path, size, COALESCE($5, content_type), etag, $7, $7, COALESCE($6, metadata)
@@ -1779,13 +1830,13 @@ impl Storage {
                 .fetch_optional(&mut *tx).await?
                 .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Object not found"))?;
             let row = ObjectRow {
-                key: row.get(0),
-                file_path: row.get(1),
-                size: row.get(2),
-                content_type: row.get(3),
-                etag: row.get(4),
-                updated_at: row.get(5),
-                metadata: metadata_from_json(row.get(6)),
+                key: row.try_get(0)?,
+                file_path: row.try_get(1)?,
+                size: row.try_get(2)?,
+                content_type: row.try_get(3)?,
+                etag: row.try_get(4)?,
+                updated_at: row.try_get(5)?,
+                metadata: metadata_from_json(row.try_get(6)?),
             };
             match tokio::fs::metadata(self.objects_root().join(&row.file_path)).await {
                 Ok(metadata) if metadata.is_file() => {}
@@ -1845,7 +1896,7 @@ impl Storage {
         database!(self, pool, {
             let mut tx = pool.begin().await?;
             lock_bucket!(tx, bucket_row.id);
-            let row = sqlx::query(
+            let path: String = sqlx::query_scalar(
                 "DELETE FROM objects WHERE bucket_id = $1 AND key = $2 RETURNING file_path",
             )
             .bind(bucket_row.id)
@@ -1853,7 +1904,6 @@ impl Storage {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Object not found"))?;
-            let path: String = row.get(0);
             tx.commit().await?;
             Ok(path)
         })
@@ -2061,23 +2111,14 @@ impl Storage {
     }
 
     async fn bucket_row(&self, bucket: &str) -> ApiResult<BucketRow> {
-        match self {
-            Self::Sqlite { pool, .. } => {
-                let row = sqlx::query("SELECT id, name, created_at FROM buckets WHERE name = ?1")
-                    .bind(bucket)
-                    .fetch_optional(pool)
-                    .await?;
-                row.map(bucket_row_from_sqlite)
-            }
-            Self::Postgres { pool, .. } => {
-                let row = sqlx::query("SELECT id, name, created_at FROM buckets WHERE name = $1")
-                    .bind(bucket)
-                    .fetch_optional(pool)
-                    .await?;
-                row.map(bucket_row_from_pg)
-            }
-        }
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Bucket not found"))
+        database!(self, pool, {
+            let id = sqlx::query_scalar("SELECT id FROM buckets WHERE name = $1")
+                .bind(bucket)
+                .fetch_optional(pool)
+                .await?
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Bucket not found"))?;
+            Ok(BucketRow { id })
+        })
     }
 
     async fn object_row(&self, bucket_id: i64, key: &str) -> ApiResult<ObjectRow> {
@@ -2094,7 +2135,7 @@ impl Storage {
                     .bind(key)
                     .fetch_optional(pool)
                     .await?;
-                Ok(row.map(object_row_from_sqlite))
+                Ok(row.map(object_row_from_sqlite).transpose()?)
             }
             Self::Postgres { pool, .. } => {
                 let row = sqlx::query("SELECT key, file_path, size, content_type, etag, updated_at, metadata FROM objects WHERE bucket_id = $1 AND key = $2")
@@ -2102,61 +2143,37 @@ impl Storage {
                     .bind(key)
                     .fetch_optional(pool)
                     .await?;
-                Ok(row.map(object_row_from_pg))
+                Ok(row.map(object_row_from_pg).transpose()?)
             }
         }
     }
 
     async fn object_refs_for_gc(&self) -> ApiResult<Vec<GcObjectRef>> {
-        match self {
-            Self::Sqlite { pool, .. } => {
-                let rows =
-                    sqlx::query("SELECT id, file_path, updated_at FROM objects ORDER BY id ASC")
-                        .fetch_all(pool)
-                        .await?;
-                Ok(rows
-                    .into_iter()
-                    .map(|row| GcObjectRef {
-                        id: row.get(0),
-                        file_path: row.get(1),
-                        updated_at: row.get(2),
-                    })
-                    .collect())
-            }
-            Self::Postgres { pool, .. } => {
-                let rows =
-                    sqlx::query("SELECT id, file_path, updated_at FROM objects ORDER BY id ASC")
-                        .fetch_all(pool)
-                        .await?;
-                Ok(rows
-                    .into_iter()
-                    .map(|row| GcObjectRef {
-                        id: row.get(0),
-                        file_path: row.get(1),
-                        updated_at: row.get(2),
-                    })
-                    .collect())
-            }
-        }
+        database!(self, pool, {
+            let rows =
+                sqlx::query_as("SELECT id, file_path, updated_at FROM objects ORDER BY id ASC")
+                    .fetch_all(pool)
+                    .await?;
+            Ok(rows
+                .into_iter()
+                .map(|(id, file_path, updated_at)| GcObjectRef {
+                    id,
+                    file_path,
+                    updated_at,
+                })
+                .collect())
+        })
     }
 
     async fn file_path_ref_count(&self, file_path: &str) -> ApiResult<i64> {
-        match self {
-            Self::Sqlite { pool, .. } => {
-                let row = sqlx::query("SELECT COUNT(*) FROM objects WHERE file_path = ?1")
+        database!(self, pool, {
+            Ok(
+                sqlx::query_scalar("SELECT COUNT(*) FROM objects WHERE file_path = $1")
                     .bind(file_path)
                     .fetch_one(pool)
-                    .await?;
-                Ok(row.get(0))
-            }
-            Self::Postgres { pool, .. } => {
-                let row = sqlx::query("SELECT COUNT(*) FROM objects WHERE file_path = $1")
-                    .bind(file_path)
-                    .fetch_one(pool)
-                    .await?;
-                Ok(row.get(0))
-            }
-        }
+                    .await?,
+            )
+        })
     }
 
     async fn delete_gc_object_ref(
@@ -2199,36 +2216,28 @@ impl ObjectRow {
     }
 }
 
-fn bucket_row_from_sqlite(row: sqlx::sqlite::SqliteRow) -> BucketRow {
-    BucketRow { id: row.get(0) }
+fn object_row_from_sqlite(row: sqlx::sqlite::SqliteRow) -> Result<ObjectRow, sqlx::Error> {
+    Ok(ObjectRow {
+        key: row.try_get(0)?,
+        file_path: row.try_get(1)?,
+        size: row.try_get(2)?,
+        content_type: row.try_get(3)?,
+        etag: row.try_get(4)?,
+        updated_at: row.try_get(5)?,
+        metadata: metadata_from_json(row.try_get(6)?),
+    })
 }
 
-fn bucket_row_from_pg(row: PgRow) -> BucketRow {
-    BucketRow { id: row.get(0) }
-}
-
-fn object_row_from_sqlite(row: sqlx::sqlite::SqliteRow) -> ObjectRow {
-    ObjectRow {
-        key: row.get(0),
-        file_path: row.get(1),
-        size: row.get(2),
-        content_type: row.get(3),
-        etag: row.get(4),
-        updated_at: row.get(5),
-        metadata: metadata_from_json(row.get::<String, _>(6)),
-    }
-}
-
-fn object_row_from_pg(row: PgRow) -> ObjectRow {
-    ObjectRow {
-        key: row.get(0),
-        file_path: row.get(1),
-        size: row.get(2),
-        content_type: row.get(3),
-        etag: row.get(4),
-        updated_at: row.get(5),
-        metadata: metadata_from_json(row.get::<String, _>(6)),
-    }
+fn object_row_from_pg(row: PgRow) -> Result<ObjectRow, sqlx::Error> {
+    Ok(ObjectRow {
+        key: row.try_get(0)?,
+        file_path: row.try_get(1)?,
+        size: row.try_get(2)?,
+        content_type: row.try_get(3)?,
+        etag: row.try_get(4)?,
+        updated_at: row.try_get(5)?,
+        metadata: metadata_from_json(row.try_get(6)?),
+    })
 }
 
 fn metadata_from_json(value: String) -> HashMap<String, String> {
@@ -2265,13 +2274,10 @@ async fn init_sqlite(pool: &SqlitePool) -> anyhow::Result<()> {
     )
     .execute(pool)
     .await?;
-    let columns = sqlx::query("PRAGMA table_info(objects)")
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('objects')")
         .fetch_all(pool)
         .await?;
-    if !columns
-        .iter()
-        .any(|row| row.get::<String, _>(1) == "metadata")
-    {
+    if !columns.iter().any(|name| name == "metadata") {
         sqlx::query("ALTER TABLE objects ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'")
             .execute(pool)
             .await?;
@@ -2798,12 +2804,17 @@ struct ListCursor {
     inclusive: bool,
 }
 impl ListCursor {
-    fn encode(&self) -> String {
-        format!(
+    fn encode(&self) -> ApiResult<String> {
+        let json = serde_json::to_vec(self).map_err(|error| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to encode continuation token: {error}"),
+            )
+        })?;
+        Ok(format!(
             "v1.{}",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(serde_json::to_vec(self).expect("cursor serialization"))
-        )
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+        ))
     }
     fn decode(value: &str, bucket: &str, prefix: &str, delimiter: &str) -> ApiResult<Self> {
         let invalid = || {
@@ -2917,6 +2928,26 @@ async fn stage_upload_with_capacity(
     expected_md5: Option<[u8; 16]>,
     capacity: Option<&capacity::Capacity>,
 ) -> ApiResult<StagedUpload> {
+    stage_upload_with_checksums(
+        objects_root,
+        body,
+        max_upload_size,
+        expected_md5,
+        None,
+        capacity,
+    )
+    .await
+}
+
+async fn stage_upload_with_checksums(
+    objects_root: &Path,
+    body: Body,
+    max_upload_size: usize,
+    expected_md5: Option<[u8; 16]>,
+    expected_crc32: Option<u32>,
+    capacity: Option<&capacity::Capacity>,
+) -> ApiResult<StagedUpload> {
+    const CRC32: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
     if let Some(c) = capacity {
         c.check(0)?;
     }
@@ -2927,6 +2958,7 @@ async fn stage_upload_with_capacity(
     let mut stream = body.into_data_stream();
     let mut md5_context = md5::Context::new();
     let mut sha256 = Sha256::new();
+    let mut crc32 = expected_crc32.map(|_| CRC32.digest());
     let mut size = 0_usize;
 
     while let Some(chunk) = stream.next().await {
@@ -2947,6 +2979,9 @@ async fn stage_upload_with_capacity(
         }
         md5_context.consume(&chunk);
         sha256.update(&chunk);
+        if let Some(crc32) = &mut crc32 {
+            crc32.update(&chunk);
+        }
         match capacity {
             Some(c) => c.write(&mut file, &chunk).await?,
             None => file.write_all(&chunk).await?,
@@ -2956,9 +2991,10 @@ async fn stage_upload_with_capacity(
     file.sync_all().await?;
     drop(file);
     let md5 = md5_context.compute();
-    if expected_md5
-        .map(|expected| expected != md5.0)
-        .unwrap_or(false)
+    if expected_md5.is_some_and(|expected| expected != md5.0)
+        || expected_crc32
+            .zip(crc32)
+            .is_some_and(|(expected, calculated)| expected != calculated.finalize())
     {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "BadDigest"));
     }
@@ -3037,20 +3073,49 @@ fn sqlite_path(database_url: &str) -> PathBuf {
 }
 
 fn list_objects_v2_xml(result: &ListObjectsV2Result) -> String {
+    list_objects_v2_xml_with_options(result, None, false)
+}
+
+fn list_objects_v2_xml_with_options(
+    result: &ListObjectsV2Result,
+    continuation_token: Option<&str>,
+    encode_keys: bool,
+) -> String {
+    const URL_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    let xml_key = |value: &str| {
+        if encode_keys {
+            percent_encoding::utf8_percent_encode(value, URL_ENCODE).to_string()
+        } else {
+            escape_xml(value)
+        }
+    };
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
     xml.push_str("<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">");
     xml.push_str(&format!("<Name>{}</Name>", escape_xml(&result.bucket)));
-    xml.push_str(&format!("<Prefix>{}</Prefix>", escape_xml(&result.prefix)));
+    xml.push_str(&format!("<Prefix>{}</Prefix>", xml_key(&result.prefix)));
     xml.push_str(&format!("<KeyCount>{}</KeyCount>", result.key_count));
     xml.push_str(&format!("<MaxKeys>{}</MaxKeys>", result.max_keys));
     xml.push_str(&format!(
         "<Delimiter>{}</Delimiter>",
-        escape_xml(&result.delimiter)
+        xml_key(&result.delimiter)
     ));
+    if encode_keys {
+        xml.push_str("<EncodingType>url</EncodingType>");
+    }
     xml.push_str(&format!(
         "<IsTruncated>{}</IsTruncated>",
         if result.is_truncated { "true" } else { "false" }
     ));
+    if let Some(token) = continuation_token {
+        xml.push_str(&format!(
+            "<ContinuationToken>{}</ContinuationToken>",
+            escape_xml(token)
+        ));
+    }
     if let Some(token) = &result.next_continuation_token {
         xml.push_str(&format!(
             "<NextContinuationToken>{}</NextContinuationToken>",
@@ -3059,7 +3124,7 @@ fn list_objects_v2_xml(result: &ListObjectsV2Result) -> String {
     }
     for item in &result.contents {
         xml.push_str("<Contents>");
-        xml.push_str(&format!("<Key>{}</Key>", escape_xml(&item.key)));
+        xml.push_str(&format!("<Key>{}</Key>", xml_key(&item.key)));
         xml.push_str(&format!(
             "<LastModified>{}</LastModified>",
             escape_xml(&item.updated_at)
@@ -3074,7 +3139,7 @@ fn list_objects_v2_xml(result: &ListObjectsV2Result) -> String {
     }
     for cp in &result.common_prefixes {
         xml.push_str("<CommonPrefixes>");
-        xml.push_str(&format!("<Prefix>{}</Prefix>", escape_xml(cp)));
+        xml.push_str(&format!("<Prefix>{}</Prefix>", xml_key(cp)));
         xml.push_str("</CommonPrefixes>");
     }
     xml.push_str("</ListBucketResult>");
@@ -3127,9 +3192,10 @@ impl From<std::io::Error> for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
 
     #[tokio::test]
-    async fn invalid_stored_etag_returns_server_error() {
+    async fn invalid_stored_etag_returns_server_error() -> anyhow::Result<()> {
         let info = ObjectInfo {
             bucket: "test-bucket".into(),
             key: "object".into(),
@@ -3160,7 +3226,7 @@ mod tests {
         .await;
         for result in [head, buffered, streamed] {
             let Err(error) = result else {
-                panic!("invalid stored ETag must be rejected");
+                anyhow::bail!("invalid stored ETag must be rejected");
             };
             assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
             assert!(error.detail.starts_with("Invalid response header value:"));
@@ -3169,21 +3235,24 @@ mod tests {
                 StatusCode::INTERNAL_SERVER_ERROR
             );
         }
+        Ok(())
     }
 
     #[test]
-    fn invalid_redirect_version_returns_server_error() {
+    fn invalid_redirect_version_returns_server_error() -> anyhow::Result<()> {
         let uri = http::Uri::from_static("/api/object/bucket/key");
         let Err(error) = public_object_version_redirect(&uri, "invalid\nversion") else {
-            panic!("invalid redirect version must be rejected");
+            anyhow::bail!("invalid redirect version must be rejected");
         };
         assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        Ok(())
     }
 
-    fn user_token(secret: &str, expires: u64) -> String {
+    fn user_token(secret: &str, expires: u64) -> anyhow::Result<String> {
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(format!("tester|user|{expires}|nonce"));
-        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+            .map_err(|error| anyhow::anyhow!(error))?;
         mac.update(payload.as_bytes());
         let signature = mac
             .finalize()
@@ -3191,41 +3260,39 @@ mod tests {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        format!("{payload}.{signature}")
+        Ok(format!("{payload}.{signature}"))
     }
 
     #[test]
-    fn user_access_token_requires_valid_signature_and_expiry() {
+    fn user_access_token_requires_valid_signature_and_expiry() -> anyhow::Result<()> {
         let now = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)?
             .as_secs();
-        let valid = user_token("secret", now + 60);
+        let valid = user_token("secret", now + 60)?;
         assert!(valid_user_access_token(&valid, "secret"));
         assert!(!valid_user_access_token(&valid, "wrong-secret"));
         assert!(!valid_user_access_token(
-            &user_token("secret", now.saturating_sub(1)),
+            &user_token("secret", now.saturating_sub(1))?,
             "secret"
         ));
+        Ok(())
     }
 
     #[test]
-    fn public_tileset_response_removes_legacy_url_but_keeps_uri() {
+    fn public_tileset_response_removes_legacy_url_but_keeps_uri() -> anyhow::Result<()> {
         let mut body =
             br#"{"root":{"content":{"uri":"tile.b3dm","url":"tile.b3dm"},"children":[]}}"#.to_vec();
         sanitize_tileset_json(&mut body);
-        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body)?;
         assert_eq!(payload["root"]["content"]["uri"], "tile.b3dm");
         assert!(payload["root"]["content"].get("url").is_none());
+        Ok(())
     }
 
     #[test]
-    fn public_objects_only_make_versioned_urls_immutable() {
-        let uri = "/api/object/models/system/structure/models/model.glb"
-            .parse::<http::Uri>()
-            .unwrap();
-        let redirect = public_object_version_redirect(&uri, "abc123")
-            .expect("valid version should produce a redirect");
+    fn public_objects_only_make_versioned_urls_immutable() -> anyhow::Result<()> {
+        let uri = "/api/object/models/system/structure/models/model.glb".parse::<http::Uri>()?;
+        let redirect = public_object_version_redirect(&uri, "abc123")?;
         assert_eq!(redirect.status(), StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(
             redirect.headers()[header::LOCATION],
@@ -3251,91 +3318,108 @@ mod tests {
         let mut terrain_response = Response::new(Body::empty());
         apply_public_object_headers(&mut terrain_response, true);
         assert_eq!(terrain_response.headers()[header::CONTENT_ENCODING], "gzip");
+        Ok(())
     }
 
-    async fn test_storage() -> (Storage, PathBuf) {
+    async fn test_storage() -> anyhow::Result<(Storage, PathBuf)> {
         let root = std::env::temp_dir().join(format!("alocals3-targeted-gc-{}", Uuid::new_v4()));
-        tokio::fs::create_dir_all(&root).await.unwrap();
+        tokio::fs::create_dir_all(&root).await?;
         let database_url = format!("sqlite:///{}", root.join("alocals3.db").display());
-        let storage = Storage::connect(&database_url, root.join("storage"))
-            .await
-            .unwrap();
-        storage.create_bucket("test-bucket").await.unwrap();
-        (storage, root)
+        let storage = Storage::connect(&database_url, root.join("storage")).await?;
+        storage.create_bucket("test-bucket").await?;
+        Ok((storage, root))
     }
 
     #[tokio::test]
-    async fn targeted_gc_reclaims_only_the_replaced_blob() {
-        let (storage, root) = test_storage().await;
+    async fn malformed_object_row_returns_error_without_committing_deletion() -> anyhow::Result<()>
+    {
+        let (storage, root) = test_storage().await?;
+        storage
+            .put_object("test-bucket", "malformed", b"payload", None, HashMap::new())
+            .await?;
+        let Storage::Sqlite { pool, .. } = &storage else {
+            anyhow::bail!("test storage must use SQLite");
+        };
+        sqlx::query("UPDATE objects SET file_path = X'FF' WHERE key = 'malformed'")
+            .execute(pool)
+            .await?;
+
+        assert!(matches!(
+            storage.get_object_info("test-bucket", "malformed").await,
+            Err(error) if error.status == StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        assert!(matches!(
+            storage.list_objects_v2("test-bucket", "", "/", 10, None).await,
+            Err(error) if error.status == StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        assert!(matches!(
+            storage.delete_object("test-bucket", "malformed").await,
+            Err(error) if error.status == StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objects WHERE key = 'malformed'")
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(count, 1);
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn targeted_gc_reclaims_only_the_replaced_blob() -> anyhow::Result<()> {
+        let (storage, root) = test_storage().await?;
         let (_, created, _) = storage
             .put_object("test-bucket", "item", b"old", None, HashMap::new())
-            .await
-            .unwrap();
+            .await?;
         assert!(created);
 
         let (_, created, retired_path) = storage
             .put_object("test-bucket", "item", b"new", None, HashMap::new())
-            .await
-            .unwrap();
+            .await?;
         assert!(!created);
-        let retired_path = retired_path.expect("overwriting different content must retire a blob");
+        let retired_path =
+            retired_path.context("overwriting different content must retire a blob")?;
         assert!(storage.objects_root().join(&retired_path).exists());
 
-        let deleted = storage
-            .reclaim_unreferenced_path(&retired_path)
-            .await
-            .unwrap();
+        let deleted = storage.reclaim_unreferenced_path(&retired_path).await?;
         assert_eq!(deleted, Some(3));
         assert!(!storage.objects_root().join(&retired_path).exists());
         assert_eq!(
-            storage
-                .get_object("test-bucket", "item")
-                .await
-                .unwrap()
-                .body,
+            storage.get_object("test-bucket", "item").await?.body,
             b"new"
         );
-        tokio::fs::remove_dir_all(root).await.unwrap();
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn targeted_gc_preserves_a_blob_shared_by_another_key() {
-        let (storage, root) = test_storage().await;
+    async fn targeted_gc_preserves_a_blob_shared_by_another_key() -> anyhow::Result<()> {
+        let (storage, root) = test_storage().await?;
         storage
             .put_object("test-bucket", "first", b"shared", None, HashMap::new())
-            .await
-            .unwrap();
+            .await?;
         storage
             .put_object("test-bucket", "second", b"shared", None, HashMap::new())
-            .await
-            .unwrap();
+            .await?;
 
         let (_, _, retired_path) = storage
             .put_object("test-bucket", "first", b"replacement", None, HashMap::new())
-            .await
-            .unwrap();
-        let retired_path = retired_path.expect("the first key must retire its old blob");
-        let deleted = storage
-            .reclaim_unreferenced_path(&retired_path)
-            .await
-            .unwrap();
+            .await?;
+        let retired_path = retired_path.context("the first key must retire its old blob")?;
+        let deleted = storage.reclaim_unreferenced_path(&retired_path).await?;
 
         assert_eq!(deleted, None);
         assert!(storage.objects_root().join(&retired_path).exists());
         assert_eq!(
-            storage
-                .get_object("test-bucket", "second")
-                .await
-                .unwrap()
-                .body,
+            storage.get_object("test-bucket", "second").await?.body,
             b"shared"
         );
-        tokio::fs::remove_dir_all(root).await.unwrap();
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn head_response_uses_database_metadata_without_reading_the_blob() {
-        let (storage, root) = test_storage().await;
+    async fn head_response_uses_database_metadata_without_reading_the_blob() -> anyhow::Result<()> {
+        let (storage, root) = test_storage().await?;
         storage
             .put_object(
                 "test-bucket",
@@ -3344,20 +3428,16 @@ mod tests {
                 Some("model/gltf-binary"),
                 HashMap::new(),
             )
-            .await
-            .unwrap();
-        let bucket = storage.bucket_row("test-bucket").await.unwrap();
-        let row = storage.object_row(bucket.id, "large.glb").await.unwrap();
-        tokio::fs::remove_file(storage.objects_root().join(row.file_path))
-            .await
-            .unwrap();
+            .await?;
+        let bucket = storage.bucket_row("test-bucket").await?;
+        let row = storage.object_row(bucket.id, "large.glb").await?;
+        tokio::fs::remove_file(storage.objects_root().join(row.file_path)).await?;
 
         let info = storage
             .get_object_info("test-bucket", "large.glb")
-            .await
-            .unwrap()
-            .unwrap();
-        let response = object_head_response(info, &HeaderMap::new()).unwrap();
+            .await?
+            .context("stored object info should exist")?;
+        let response = object_head_response(info, &HeaderMap::new())?;
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -3373,12 +3453,13 @@ mod tests {
             .get_object("test-bucket", "large.glb")
             .await
             .is_err());
-        tokio::fs::remove_dir_all(root).await.unwrap();
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn streamed_object_response_supports_full_and_range_reads() {
-        let (storage, root) = test_storage().await;
+    async fn streamed_object_response_supports_full_and_range_reads() -> anyhow::Result<()> {
+        let (storage, root) = test_storage().await?;
         let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
         let (info, _, _) = storage
             .put_object(
@@ -3388,18 +3469,15 @@ mod tests {
                 Some("application/octet-stream"),
                 HashMap::new(),
             )
-            .await
-            .unwrap();
+            .await?;
 
         let response = stream_object_response(
             storage
                 .get_object_source("test-bucket", "stream.bin")
-                .await
-                .unwrap(),
+                .await?,
             &HeaderMap::new(),
         )
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[header::CACHE_CONTROL],
@@ -3413,9 +3491,7 @@ mod tests {
             response.headers()[header::ETAG],
             format!("\"{}\"", info.etag)
         );
-        let body = axum::body::to_bytes(response.into_body(), payload.len())
-            .await
-            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), payload.len()).await?;
         assert_eq!(body.as_ref(), payload);
 
         let mut range_headers = HeaderMap::new();
@@ -3423,49 +3499,44 @@ mod tests {
         let response = stream_object_response(
             storage
                 .get_object_source("test-bucket", "stream.bin")
-                .await
-                .unwrap(),
+                .await?,
             &range_headers,
         )
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(response.headers()[header::CONTENT_LENGTH], "10");
         assert_eq!(
             response.headers()[header::CONTENT_RANGE],
             format!("bytes 10-19/{}", payload.len())
         );
-        let body = axum::body::to_bytes(response.into_body(), 10)
-            .await
-            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 10).await?;
         assert_eq!(body.as_ref(), &payload[10..20]);
 
         let mut conditional_headers = HeaderMap::new();
         conditional_headers.insert(
             header::IF_NONE_MATCH,
-            HeaderValue::from_str(&format!("\"{}\"", info.etag)).unwrap(),
+            HeaderValue::from_str(&format!("\"{}\"", info.etag))?,
         );
         let response = stream_object_response(
             storage
                 .get_object_source("test-bucket", "stream.bin")
-                .await
-                .unwrap(),
+                .await?,
             &conditional_headers,
         )
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(
             response.headers()[header::CACHE_CONTROL],
             "private, no-cache"
         );
 
-        tokio::fs::remove_dir_all(root).await.unwrap();
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn copy_object_shares_blob_and_preserves_metadata() {
-        let (storage, root) = test_storage().await;
+    async fn copy_object_shares_blob_and_preserves_metadata() -> anyhow::Result<()> {
+        let (storage, root) = test_storage().await?;
         let mut metadata = HashMap::new();
         metadata.insert("foo".to_string(), "bar".to_string());
         storage
@@ -3476,14 +3547,10 @@ mod tests {
                 Some("application/x-source"),
                 metadata.clone(),
             )
-            .await
-            .unwrap();
+            .await?;
 
-        let source_bucket = storage.bucket_row("test-bucket").await.unwrap();
-        let source = storage
-            .object_row(source_bucket.id, "source.bin")
-            .await
-            .unwrap();
+        let source_bucket = storage.bucket_row("test-bucket").await?;
+        let source = storage.object_row(source_bucket.id, "source.bin").await?;
         let (copied, retired) = storage
             .copy_object(
                 "test-bucket",
@@ -3493,27 +3560,23 @@ mod tests {
                 None,
                 None,
             )
-            .await
-            .unwrap();
-        let destination = storage
-            .object_row(source_bucket.id, "copy.bin")
-            .await
-            .unwrap();
+            .await?;
+        let destination = storage.object_row(source_bucket.id, "copy.bin").await?;
 
         assert_eq!(destination.file_path, source.file_path);
         assert_eq!(copied.metadata, metadata);
         assert_eq!(copied.content_type, "application/x-source");
         assert_eq!(retired, None);
-        tokio::fs::remove_dir_all(root).await.unwrap();
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn copy_object_can_replace_metadata_without_copying_blob() {
-        let (storage, root) = test_storage().await;
+    async fn copy_object_can_replace_metadata_without_copying_blob() -> anyhow::Result<()> {
+        let (storage, root) = test_storage().await?;
         storage
             .put_object("test-bucket", "source", b"payload", None, HashMap::new())
-            .await
-            .unwrap();
+            .await?;
         let mut replacement = HashMap::new();
         replacement.insert("foo".to_string(), "new".to_string());
         let (copied, _) = storage
@@ -3525,18 +3588,18 @@ mod tests {
                 Some("text/custom"),
                 Some(replacement.clone()),
             )
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(copied.metadata, replacement);
         assert_eq!(copied.content_type, "text/custom");
 
-        let response = object_head_response(copied, &HeaderMap::new()).unwrap();
+        let response = object_head_response(copied, &HeaderMap::new())?;
         assert_eq!(response.headers()["x-amz-meta-foo"], "new");
-        tokio::fs::remove_dir_all(root).await.unwrap();
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn upload_body_is_staged_incrementally_with_both_digests() {
+    async fn upload_body_is_staged_incrementally_with_both_digests() -> anyhow::Result<()> {
         let root = std::env::temp_dir().join(format!("alocals3-stage-{}", Uuid::new_v4()));
         let payload = b"first chunk-second chunk";
         let expected_md5 = md5::compute(payload);
@@ -3551,36 +3614,37 @@ mod tests {
             payload.len(),
             Some(expected_md5.0),
         )
-        .await
-        .unwrap();
+        .await?;
         assert_eq!(staged.size, payload.len() as i64);
         assert_eq!(staged.etag, format!("{expected_md5:x}"));
         assert_eq!(staged.sha256, format!("{:x}", Sha256::digest(payload)));
-        assert_eq!(tokio::fs::read(&staged.temp_path).await.unwrap(), payload);
+        assert_eq!(tokio::fs::read(&staged.temp_path).await?, payload);
         let temp_path = staged.temp_path.clone();
         drop(staged);
         assert!(!temp_path.exists());
-        tokio::fs::remove_dir_all(root).await.unwrap();
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn oversized_or_bad_digest_upload_removes_staging_file() {
+    async fn oversized_or_bad_digest_upload_removes_staging_file() -> anyhow::Result<()> {
         let root = std::env::temp_dir().join(format!("alocals3-stage-{}", Uuid::new_v4()));
         let oversized = stage_upload(&root, Body::from("too large"), 3, None)
             .await
             .err()
-            .unwrap();
+            .context("invalid upload must be rejected")?;
         assert_eq!(oversized.status, StatusCode::PAYLOAD_TOO_LARGE);
 
         let bad_digest = stage_upload(&root, Body::from("payload"), 0, Some([0; 16]))
             .await
             .err()
-            .unwrap();
+            .context("invalid upload must be rejected")?;
         assert_eq!(bad_digest.status, StatusCode::BAD_REQUEST);
         assert_eq!(bad_digest.detail, "BadDigest");
 
-        let mut entries = tokio::fs::read_dir(&root).await.unwrap();
-        assert!(entries.next_entry().await.unwrap().is_none());
-        tokio::fs::remove_dir_all(root).await.unwrap();
+        let mut entries = tokio::fs::read_dir(&root).await?;
+        assert!(entries.next_entry().await?.is_none());
+        tokio::fs::remove_dir_all(root).await?;
+        Ok(())
     }
 }

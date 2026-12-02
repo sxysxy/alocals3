@@ -32,7 +32,7 @@ pub(super) async fn get(
             .await?;
         Ok(Json(Config {
             rules: match row {
-                Some(r) => parse(&r.get::<String, _>(0))?,
+                Some(r) => parse(&r.try_get::<String, _>(0)?)?,
                 None => Vec::new(),
             },
         }))
@@ -176,7 +176,7 @@ async fn page(
             .fetch_optional(&mut *tx)
             .await?;
         let mut rules = match rules {
-            Some(r) => parse(&r.get::<String, _>(0))?,
+            Some(r) => parse(&r.try_get::<String, _>(0)?)?,
             None => Vec::new(),
         };
         if include_disabled && !delete {
@@ -191,10 +191,10 @@ async fn page(
         let mut retired = HashSet::new();
         let mut ids = Vec::new();
         for row in rows.into_iter().take(limit as usize) {
-            let object_id: i64 = row.get(0);
+            let object_id: i64 = row.try_get(0)?;
             ids.push(object_id);
-            retired.insert(row.get::<String, _>(2));
-            objects.push(serde_json::json!({"id": object_id, "key": row.get::<String, _>(1), "size": row.get::<i64, _>(3), "updated_at": row.get::<String, _>(4)}));
+            retired.insert(row.try_get::<String, _>(2)?);
+            objects.push(serde_json::json!({"id": object_id, "key": row.try_get::<String, _>(1)?, "size": row.try_get::<i64, _>(3)?, "updated_at": row.try_get::<String, _>(4)?}));
         }
         if delete && !ids.is_empty() {
             let mut query = sqlx::QueryBuilder::new("DELETE FROM objects WHERE bucket_id = ");
@@ -234,9 +234,9 @@ pub(super) fn start(state: AppState, interval: Duration) {
 async fn sweep(state: &AppState) -> ApiResult<()> {
     let mut after_bucket = 0_i64;
     loop {
-        let buckets: Vec<(i64, String)> = database!(&*state.storage, pool, {
-            sqlx::query("SELECT b.id, b.name FROM buckets b JOIN lifecycle_config c ON c.bucket_id = b.id WHERE b.id > $1 ORDER BY b.id LIMIT 128")
-                .bind(after_bucket).fetch_all(pool).await?.into_iter().map(|r| (r.get(0), r.get(1))).collect()
+        let buckets = database!(&*state.storage, pool, {
+            sqlx::query_as::<_, (i64, String)>("SELECT b.id, b.name FROM buckets b JOIN lifecycle_config c ON c.bucket_id = b.id WHERE b.id > $1 ORDER BY b.id LIMIT 128")
+                .bind(after_bucket).fetch_all(pool).await?
         });
         if buckets.is_empty() {
             break;

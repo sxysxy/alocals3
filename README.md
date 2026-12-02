@@ -104,10 +104,11 @@ Server CLI flags:
 - `--log-level`: log level or `tracing_subscriber` filter directive, default `info`
 - `--max-upload-size`: maximum upload body size in bytes, enforced while streaming; default `0` means unlimited
 - `--max-concurrent-uploads`: maximum number of request bodies concurrently streaming to disk, default `16`
-- `--auth-enabled <true|false>`: explicitly enable or disable authentication, default `false`
+- `--auth-enabled <true|false>`: require legacy Bearer and HMAC credentials, default `false`
 - `--service-token`: bearer token for the internal `/s3` API; empty by default
 - `--user-auth-secret`: HMAC secret for the read-only `/api/object` API; empty by default
 - `--object-auth-cookie`: browser access-token cookie name, default `alocals3-auth-cookie`
+- `--sts-config`: JSON configuration file enabling AWS-compatible STS and path-style S3
 - `--version`: print server version and author information
 
 Environment variables:
@@ -117,25 +118,29 @@ Environment variables:
 - `ALOCALS3_LOG_LEVEL`: default `info`
 - `ALOCALS3_MAX_UPLOAD_SIZE`: default `0`
 - `ALOCALS3_MAX_CONCURRENT_UPLOADS`: default `16`
-- `ALOCALS3_AUTH_ENABLED`: authentication switch, default `false`; the CLI flag takes precedence
+- `ALOCALS3_AUTH_ENABLED`: legacy authentication switch, default `false`. The CLI flag takes precedence.
 - `ALOCALS3_SERVICE_TOKEN`: bearer token required by `/s3` when authentication is enabled
 - `ALOCALS3_USER_AUTH_SECRET`: HMAC secret used to validate Lauraycs access tokens on `/api/object`
 - `ALOCALS3_OBJECT_AUTH_COOKIE`: access-token cookie name, default `alocals3-auth-cookie`
+- `ALOCALS3_STS_CONFIG`: path to the STS configuration file
 
 ### Authentication
 
-Authentication is controlled explicitly by `--auth-enabled <true|false>` (or
-`ALOCALS3_AUTH_ENABLED`). Credentials no longer implicitly enable it:
+The server selects its authentication mode from `--sts-config` and
+`--auth-enabled` (or `ALOCALS3_AUTH_ENABLED`).
 
 - With `--auth-enabled true`, `/s3` requires
   `Authorization: Bearer <service-token>`, while
   `/api/object/{bucket}/{key}` requires a valid HMAC user token. Both
   `--service-token` and `--user-auth-secret` are required; the server refuses to
   start if either is empty.
-- With `--auth-enabled false` (the default), both API families are accessible
-  without credentials. Token and secret values may remain configured, but are
-  ignored until authentication is enabled.
-- `/healthz` does not require authentication.
+- Without an STS config, `--auth-enabled false` (the default) serves the legacy
+  APIs without credentials.
+- With an STS config, `--auth-enabled false` selects STS-only mode. The server
+  registers the AWS-compatible APIs and leaves the legacy `/s3*`,
+  `/api/object/*`, and `/metrics` endpoints disabled by default. Use `--auth-enabled true`
+  and both legacy secrets to serve the protected legacy APIs alongside STS.
+- `/healthz` and `/readyz` are available in all modes.
 
 The switch and credentials can all be supplied directly on the command line:
 
@@ -241,6 +246,163 @@ Use an absolute SQLite path in scripts and services to avoid accidentally writin
 Logging is written to stderr. Common levels are `debug`, `info`, `warn`, and `error`; full `EnvFilter` directives such as `warn,alocals3_server=debug` are also accepted.
 
 PUT request bodies are streamed to temporary files while MD5 and SHA-256 are calculated incrementally, so memory use does not grow with object size. Completed uploads are synced and atomically moved into the content-addressed blob layout before metadata is committed. `--max-concurrent-uploads` bounds active upload streams, and `--max-upload-size` is enforced for both fixed-length and chunked requests.
+
+### Temporary S3 credentials with STS
+
+The Web Service authenticates its users and builds a session policy from their
+project permissions. It calls `AssumeRole` using a dedicated service account and
+returns the temporary credentials and S3 endpoint to the authorized client.
+Object operations go directly from the client to alocals3.
+
+Start the server with `--sts-config /path/to/sts.json` for STS-only mode.
+Pass `--auth-enabled false` if `ALOCALS3_AUTH_ENABLED` is already set to `true`.
+Restrict access to the configuration file and use HTTPS outside
+local development. Generate `session_signing_key` as 32 random bytes encoded
+with unpadded base64url, and generate a separate random service-account secret
+of 32–128 printable ASCII characters. Keep both out of source control. The Web
+Service needs only its service-account access key and secret.
+
+```json
+{
+  "region": "us-east-1",
+  "session_signing_key": "<base64url of 32 random bytes>",
+  "service_accounts": [
+    {
+      "access_key_id": "AKIAEXAMPLE012345678",
+      "secret_access_key": "<independently generated secret>"
+    }
+  ],
+  "roles": [
+    {
+      "arn": "arn:aws:iam::123456789012:role/storage-broker",
+      "trusted_access_key_ids": ["AKIAEXAMPLE012345678"],
+      "max_session_duration": 3600,
+      "policy": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+            "Resource": "arn:aws:s3:::simulation/projects/*"
+          },
+          {
+            "Effect": "Allow",
+            "Action": "s3:ListBucket",
+            "Resource": "arn:aws:s3:::simulation",
+            "Condition": {"StringLike": {"s3:prefix": "projects/*"}}
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+In the Web Service, derive the project prefix and actions from authenticated
+business permissions. Return only `result["Credentials"]` and the endpoint
+and region the client should use.
+
+```python
+import json
+import os
+
+import boto3
+from botocore.config import Config
+
+endpoint = "https://s3.example.com"
+region = "us-east-1"
+sts = boto3.client(
+    "sts", endpoint_url=endpoint, region_name=region,
+    aws_access_key_id=os.environ["WEB_STS_ACCESS_KEY_ID"],
+    aws_secret_access_key=os.environ["WEB_STS_SECRET_ACCESS_KEY"],
+)
+# This scope is derived by the Web Service after authorizing the current user.
+policy = {"Version": "2012-10-17", "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:GetObject", "s3:PutObject"],
+    "Resource": "arn:aws:s3:::simulation/projects/project-123/*",
+}]}
+result = sts.assume_role(
+    RoleArn="arn:aws:iam::123456789012:role/storage-broker",
+    RoleSessionName="project-123",
+    DurationSeconds=900,
+    Policy=json.dumps(policy),
+)
+
+# In the API client, use the temporary credentials returned by the Web Service.
+credentials = result["Credentials"]
+s3 = boto3.client(
+    "s3", endpoint_url=endpoint, region_name=region,
+    aws_access_key_id=credentials["AccessKeyId"],
+    aws_secret_access_key=credentials["SecretAccessKey"],
+    aws_session_token=credentials["SessionToken"],
+    config=Config(
+        signature_version="s3v4",
+        s3={"addressing_style": "path"},
+        request_checksum_calculation="when_required",
+        response_checksum_validation="when_required",
+    ),
+)
+s3.put_object(Bucket="simulation", Key="projects/project-123/result.bin", Body=b"result")
+```
+
+For a fresh deployment, give a provisioning role `s3:CreateBucket` on the exact
+bucket ARN, such as `arn:aws:s3:::simulation`. Use credentials from that role to
+call `s3.create_bucket(Bucket="simulation")` in `us-east-1`. For another region,
+pass `CreateBucketConfiguration={"LocationConstraint": region}` matching the
+configured region. Keep this permission out of object-access sessions.
+
+- STS accepts SigV4-signed AWS Query `POST /` for `AssumeRole` with version
+  `2011-06-15`. Role ARNs are local configuration identifiers. The duration
+  must be 900 seconds or more and within the role limit, which defaults to 3600
+  and can be set up to 43200. The requested duration defaults to 3600 seconds
+  or the role limit, whichever is lower. The optional inline policy is limited
+  to 2048 UTF-8 bytes.
+- A request must be allowed by the role policy and by the inline policy when
+  one was supplied. Deny takes precedence in each policy. Both use version
+  `2012-10-17`, a statement or statement array, and named actions
+  `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket`, and
+  `s3:CreateBucket`.
+  Use an exact bucket ARN and exact object keys or a final `*` for an object
+  prefix. For `ListBucket`, use the bucket ARN and optionally one
+  `StringEquals` or `StringLike` condition on `s3:prefix`. `StringLike` supports
+  literals and a final `*`. A list Deny blocks intersecting prefixes, including
+  parent prefixes that could expose denied names. Unsupported policy constructs
+  and STS parameters are rejected, including action wildcards, policy variables,
+  `Not*`, principals, other conditions, managed policy ARNs, external IDs,
+  tags, and MFA parameters.
+- A trusted runtime role can explicitly enable `internal_service_access` for
+  alocals3's internal JSON, multipart, and administrative protocols. In STS-only
+  mode those routes require header-signed service sessions. Internal service
+  access is an administrative grant independent of S3 policies, so internal
+  roles reject inline policies and should have dedicated trusted accounts.
+  The bundled native SDK selects STS with `ALOCALS3_STS_ACCESS_KEY_ID`,
+  `ALOCALS3_STS_SECRET_ACCESS_KEY`, `ALOCALS3_STS_ROLE_ARN`, and
+  `ALOCALS3_STS_REGION`. Keep the browser's read-only signer on a separate role.
+- Path-style S3 supports `GetObject` (including ranges), `HeadObject`,
+  `PutObject`, `DeleteObject`, `CopyObject`, `ListObjectsV2`, and `CreateBucket`.
+  Copies require `GetObject` on the source and `PutObject` on the destination.
+  The session token is required in SigV4 headers or the presigned URL, and
+  presigned access ends when the session expires. Temporary credentials cannot
+  assume roles or authenticate to the legacy APIs.
+- This endpoint accepts ordinary uploads with `put_object`, including streamed
+  bodies with a known length. It rejects AWS chunked/trailer uploads and S3
+  operations outside the supported set, including multipart uploads, bucket
+  deletion, versioning, ACLs, tagging, and multi-object delete.
+  boto3's `upload_file` can switch to multipart automatically. Set path-style
+  addressing in SDKs and keep the signed host, URI, and query intact if using a
+  reverse proxy. The names `s3`, `s3-admin`, `s3-multipart`, `s3-uploads`,
+  `api`, `healthz`, `readyz`, and `metrics` are reserved for server routes.
+- Replicas that serve the same credentials need the same STS configuration and
+  synchronized clocks. Sessions survive restarts with that configuration.
+  Rotating the signing key or issuer secret, removing issuer trust, or editing
+  the role's policy invalidates affected sessions once all replicas have
+  restarted with the new configuration. Individual Web Service permission
+  changes take effect on the next issuance. Existing sessions last until
+  expiration unless invalidated by a configuration change.
+
+See the AWS references for [AssumeRole](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html)
+and [SigV4 presigned requests](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-query-string-auth.html).
 
 ## Storage Layout
 

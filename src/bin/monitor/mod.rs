@@ -67,8 +67,7 @@ pub(super) async fn middleware(
         .inflight_headers
         .fetch_add(1, Ordering::Relaxed);
     let _inflight = Inflight(state.monitor.clone());
-    let (mut parts, body) = request.into_parts();
-    parts.headers.insert("x-request-id", request_id.clone());
+    let (parts, body) = request.into_parts();
     let monitor = state.monitor.clone();
     let body = Body::from_stream(body.into_data_stream().map(move |result| {
         if let Ok(bytes) = &result {
@@ -117,10 +116,10 @@ async fn snapshot(state: &AppState) -> ApiResult<Snapshot> {
             (SELECT COUNT(*) FROM pending_uploads), (SELECT CAST(COALESCE(SUM(size),0) AS BIGINT) FROM pending_upload_parts) FROM bucket_usage")
             .fetch_one(pool).await?;
         Snapshot {
-            object_count: row.get(0),
-            logical_bytes: row.get(1),
-            pending_uploads: row.get(2),
-            pending_part_bytes: row.get(3),
+            object_count: row.try_get(0)?,
+            logical_bytes: row.try_get(1)?,
+            pending_uploads: row.try_get(2)?,
+            pending_part_bytes: row.try_get(3)?,
             ..Snapshot::default()
         }
     });

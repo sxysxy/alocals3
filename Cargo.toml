@@ -1,6 +1,6 @@
 [package]
 name = "alocals3-rust"
-version = "0.11.4"
+version = "0.12.0"
 edition = "2021"
 rust-version = "1.89"
 authors = ["HfCloud(sxysxygm@gmail.com)"]
@@ -30,6 +30,7 @@ base64 = { version = "0.22", optional = true }
 bytes = { version = "1", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive", "env"], optional = true }
+crc = { version = "3", optional = true }
 fs2 = { version = "0.4", optional = true }
 futures-util = { version = "0.3", optional = true }
 http = { version = "1", optional = true }
@@ -40,9 +41,10 @@ percent-encoding = "2"
 pyo3 = { version = "0.29", features = ["abi3-py312"], optional = true }
 pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "stream"] }
+roxmltree = { version = "0.21", optional = true }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1", features = ["raw_value"], optional = true }
 sha2 = "0.10"
 subtle = { version = "2", optional = true }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "postgres"], optional = true }
@@ -59,17 +61,19 @@ features = ["extension-module"]
 
 [features]
 default = []
-extension-module = ["dep:pyo3", "pyo3/extension-module", "dep:pyo3-async-runtimes", "dep:serde", "dep:serde_json"]
+extension-module = ["dep:pyo3", "pyo3/extension-module", "dep:pyo3-async-runtimes", "dep:serde", "dep:serde_json", "dep:hmac", "dep:roxmltree"]
 server = [
     "dep:anyhow",
     "dep:axum",
     "dep:base64",
     "dep:bytes",
     "dep:clap",
+    "dep:crc",
     "dep:futures-util",
     "dep:fs2",
     "dep:http",
     "dep:hmac",
+    "dep:roxmltree",
     "dep:serde",
     "dep:serde_json",
     "dep:sqlx",

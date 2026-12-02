@@ -63,8 +63,8 @@ async fn main() -> anyhow::Result<()> {
             "INSERT INTO buckets (name, created_at) VALUES ($1, $2)
              ON CONFLICT (name) DO UPDATE SET created_at = EXCLUDED.created_at",
         )
-        .bind(row.get::<String, _>(1))
-        .bind(row.get::<String, _>(2))
+        .bind(row.try_get::<String, _>(1)?)
+        .bind(row.try_get::<String, _>(2)?)
         .execute(&mut *transaction)
         .await?;
         bucket_count += 1;
@@ -89,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
             break;
         }
         for row in rows {
-            last_id = row.get(0);
+            last_id = row.try_get(0)?;
             sqlx::query(
                 "INSERT INTO objects
                  (bucket_id, key, file_path, size, content_type, etag, updated_at, created_at, metadata)
@@ -103,15 +103,15 @@ async fn main() -> anyhow::Result<()> {
                    created_at = EXCLUDED.created_at,
                    metadata = EXCLUDED.metadata",
             )
-            .bind(row.get::<String, _>(1))
-            .bind(row.get::<String, _>(2))
-            .bind(row.get::<String, _>(3))
-            .bind(row.get::<i64, _>(4))
-            .bind(row.get::<String, _>(5))
-            .bind(row.get::<String, _>(6))
-            .bind(row.get::<String, _>(7))
-            .bind(row.get::<String, _>(8))
-            .bind(row.get::<String, _>(9))
+            .bind(row.try_get::<String, _>(1)?)
+            .bind(row.try_get::<String, _>(2)?)
+            .bind(row.try_get::<String, _>(3)?)
+            .bind(row.try_get::<i64, _>(4)?)
+            .bind(row.try_get::<String, _>(5)?)
+            .bind(row.try_get::<String, _>(6)?)
+            .bind(row.try_get::<String, _>(7)?)
+            .bind(row.try_get::<String, _>(8)?)
+            .bind(row.try_get::<String, _>(9)?)
             .execute(&mut *transaction)
             .await?;
             object_count += 1;
@@ -149,11 +149,12 @@ async fn validate_source(pool: &SqlitePool) -> anyhow::Result<()> {
 
 async fn sqlite_has_column(pool: &SqlitePool, table: &str, column: &str) -> anyhow::Result<bool> {
     let sql = format!("PRAGMA table_info({table})");
-    Ok(sqlx::query(&sql)
-        .fetch_all(pool)
-        .await?
-        .iter()
-        .any(|row| row.get::<String, _>(1) == column))
+    for row in sqlx::query(&sql).fetch_all(pool).await? {
+        if row.try_get::<String, _>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn init_pg(pool: &PgPool) -> anyhow::Result<()> {

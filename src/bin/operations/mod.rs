@@ -133,8 +133,8 @@ pub(super) async fn delete_many(
             let mut existing = HashMap::new();
             for row in query.build().fetch_all(&mut *tx).await? {
                 existing.insert(
-                    row.get::<String, _>(0),
-                    (row.get::<String, _>(1), row.get::<String, _>(2)),
+                    row.try_get::<String, _>(0)?,
+                    (row.try_get::<String, _>(1)?, row.try_get::<String, _>(2)?),
                 );
             }
             let mut keys = Vec::new();
@@ -219,8 +219,8 @@ pub(super) async fn bucket_usage(
             (SELECT CAST(COALESCE(SUM(p.size),0) AS BIGINT) FROM pending_upload_parts p JOIN pending_uploads s ON p.upload_id = s.upload_id WHERE s.bucket_id = b.id)
             FROM buckets b LEFT JOIN bucket_usage u ON u.bucket_id = b.id WHERE b.id = $1").bind(id).fetch_one(pool).await?;
         Ok(Json(
-            serde_json::json!({"bucket": bucket, "object_count": row.get::<i64, _>(0), "logical_bytes": row.get::<i64, _>(1),
-            "max_bytes": row.get::<i64, _>(2), "pending_part_bytes": row.get::<i64, _>(3)}),
+            serde_json::json!({"bucket": bucket, "object_count": row.try_get::<i64, _>(0)?, "logical_bytes": row.try_get::<i64, _>(1)?,
+            "max_bytes": row.try_get::<i64, _>(2)?, "pending_part_bytes": row.try_get::<i64, _>(3)?}),
         ))
     })
 }

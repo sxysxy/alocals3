@@ -88,13 +88,20 @@ async fn read_session(storage: &Storage, id: &str, with_parts: bool) -> ApiResul
         let row = sqlx::query("SELECT session FROM pending_uploads WHERE upload_id = $1 UNION ALL SELECT session FROM completed_uploads WHERE upload_id = $1")
             .bind(id).fetch_optional(pool).await?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Upload not found"))?;
-        let mut session: Session = serde_json::from_str(&row.get::<String, _>(0))
+        let mut session: Session = serde_json::from_str(&row.try_get::<String, _>(0)?)
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         if with_parts && session.completed.is_none() {
             for row in sqlx::query("SELECT part_number, etag, size, file FROM pending_upload_parts WHERE upload_id = $1 ORDER BY part_number")
                 .bind(id).fetch_all(pool).await? {
-                let number = row.get::<i64, _>(0) as u64;
-                session.parts.insert(number, Part { part_number: number, etag: row.get(1), size: row.get(2), file: row.get(3) });
+                let number = u64::try_from(row.try_get::<i64, _>(0)?).map_err(|_| {
+                    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Invalid stored part number")
+                })?;
+                session.parts.insert(number, Part {
+                    part_number: number,
+                    etag: row.try_get(1)?,
+                    size: row.try_get(2)?,
+                    file: row.try_get(3)?,
+                });
             }
         }
         Ok(session)
@@ -126,20 +133,19 @@ async fn record_part(
 ) -> ApiResult<Option<String>> {
     database!(storage, pool, {
         let mut tx = pool.begin().await?;
-        let old = sqlx::query(
+        let old = sqlx::query_scalar(
             "SELECT file FROM pending_upload_parts WHERE upload_id = $1 AND part_number = $2",
         )
         .bind(id)
         .bind(part.part_number as i64)
         .fetch_optional(&mut *tx)
-        .await?
-        .map(|row| row.get::<String, _>(0));
+        .await?;
         sqlx::query("INSERT INTO pending_upload_parts (upload_id, part_number, etag, size, file) VALUES ($1, $2, $3, $4, $5) ON CONFLICT(upload_id, part_number) DO UPDATE SET etag = EXCLUDED.etag, size = EXCLUDED.size, file = EXCLUDED.file")
             .bind(id).bind(part.part_number as i64).bind(&part.etag).bind(part.size).bind(&part.file).execute(&mut *tx).await?;
         if max_size != 0 {
             // Cast on PostgreSQL SUM(bigint), which otherwise returns NUMERIC.
-            let total: i64 = sqlx::query("SELECT CAST(COALESCE(SUM(size), 0) AS BIGINT) FROM pending_upload_parts WHERE upload_id = $1")
-                .bind(id).fetch_one(&mut *tx).await?.get(0);
+            let total: i64 = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(size), 0) AS BIGINT) FROM pending_upload_parts WHERE upload_id = $1")
+                .bind(id).fetch_one(&mut *tx).await?;
             if total as u64 > max_size as u64 {
                 return Err(ApiError::new(
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -511,8 +517,8 @@ async fn clean_part_files(dir: &Path) {
 pub(super) async fn bucket_sessions(storage: &Storage, bucket: &str) -> ApiResult<Vec<String>> {
     let bucket_id = storage.bucket_row(bucket).await?.id;
     database!(storage, pool, {
-        Ok(sqlx::query("SELECT upload_id FROM pending_uploads WHERE bucket_id = $1 UNION ALL SELECT upload_id FROM completed_uploads WHERE bucket_id = $1")
-            .bind(bucket_id).fetch_all(pool).await?.iter().map(|row| row.get(0)).collect())
+        Ok(sqlx::query_scalar("SELECT upload_id FROM pending_uploads WHERE bucket_id = $1 UNION ALL SELECT upload_id FROM completed_uploads WHERE bucket_id = $1")
+            .bind(bucket_id).fetch_all(pool).await?)
     })
 }
 
@@ -600,10 +606,10 @@ pub(super) async fn list_uploads(
             WHERE u.bucket_id = $1 AND u.upload_id > $2 GROUP BY u.upload_id, u.session ORDER BY u.upload_id LIMIT $3")
             .bind(bucket.id).bind(query.continuation_token.as_deref().unwrap_or("")).bind(limit + 1).fetch_all(pool).await?;
         for row in rows {
-            let session: Session = serde_json::from_str(&row.get::<String, _>(0))
+            let session: Session = serde_json::from_str(&row.try_get::<String, _>(0)?)
                 .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             uploads.push(serde_json::json!({"upload_id": session.upload_id, "bucket": session.bucket, "key": session.key,
-                "last_activity": session.last_activity, "size": row.get::<i64, _>(1), "part_count": row.get::<i64, _>(2)}));
+                "last_activity": session.last_activity, "size": row.try_get::<i64, _>(1)?, "part_count": row.try_get::<i64, _>(2)?}));
         }
     });
     let truncated = uploads.len() > limit as usize;
@@ -660,8 +666,8 @@ pub(super) async fn cleanup_idle(storage: &Storage, idle: Duration) -> ApiResult
     let mut removed = 0;
     loop {
         let ids: Vec<String> = database!(storage, pool, {
-            sqlx::query("SELECT upload_id FROM pending_uploads WHERE upload_id > $1 ORDER BY upload_id LIMIT 256")
-                .bind(&after).fetch_all(pool).await?.iter().map(|r| r.get(0)).collect()
+            sqlx::query_scalar("SELECT upload_id FROM pending_uploads WHERE upload_id > $1 ORDER BY upload_id LIMIT 256")
+                .bind(&after).fetch_all(pool).await?
         });
         if ids.is_empty() {
             break;

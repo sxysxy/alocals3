@@ -1,8 +1,9 @@
+use super::python_auth::{legacy_headers, AsyncAuth, ServiceAuth};
 use super::{bucket_path, encode_key, encode_segment, http_error, http_status_error, object_path};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, RANGE};
+use reqwest::header::{HeaderMap, CONTENT_LENGTH, CONTENT_TYPE, RANGE};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +18,7 @@ struct AsyncHttpInner {
     base_url: String,
     client: reqwest::Client,
     stream_client: reqwest::Client,
+    auth: AsyncAuth,
 }
 
 impl AsyncHttpInner {
@@ -66,6 +68,7 @@ pub(super) struct RustObjectWriterAsync {
 
 struct AsyncWriterState {
     client: reqwest::Client,
+    auth: AsyncAuth,
     url: String,
     content_type: Option<String>,
     file: Option<tokio::fs::File>,
@@ -86,29 +89,17 @@ impl RustHttpClientAsync {
         service_token: Option<&str>,
     ) -> PyResult<Self> {
         let timeout = std::time::Duration::from_secs_f64(timeout.max(0.001));
-        let resolved_service_token = service_token
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                std::env::var("ALOCALS3_SERVICE_TOKEN")
-                    .ok()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-            });
-        let mut default_headers = HeaderMap::new();
-        if let Some(token) = resolved_service_token {
-            let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
-                pyo3::exceptions::PyValueError::new_err("invalid alocals3 service token")
-            })?;
-            default_headers.insert(AUTHORIZATION, value);
-        }
+        let sts = ServiceAuth::from_env(base_url)?;
+        let default_headers = legacy_headers(service_token, sts.is_some())?;
 
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
             .default_headers(default_headers.clone());
         if disable_proxy {
             builder = builder.no_proxy();
+        }
+        if sts.is_some() {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
         }
         let client = builder.build().map_err(http_error)?;
 
@@ -118,13 +109,18 @@ impl RustHttpClientAsync {
         if disable_proxy {
             stream_builder = stream_builder.no_proxy();
         }
+        if sts.is_some() {
+            stream_builder = stream_builder.redirect(reqwest::redirect::Policy::none());
+        }
         let stream_client = stream_builder.build().map_err(http_error)?;
+        let auth = AsyncAuth::new(sts, client.clone());
 
         Ok(Self {
             inner: Arc::new(AsyncHttpInner {
                 base_url: base_url.trim_end_matches('/').to_string(),
                 client,
                 stream_client,
+                auth,
             }),
         })
     }
@@ -139,8 +135,9 @@ impl RustHttpClientAsync {
             .inner
             .client
             .head(self.inner.url(&object_path(bucket, key)));
+        let auth = self.inner.auth.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let response = checked_response(request).await?;
+            let response = checked_response(&auth, request).await?;
             Ok(headers_to_map(response.headers()))
         })
     }
@@ -401,7 +398,7 @@ impl RustHttpClientAsync {
                 request = request.header("if-none-match", value);
             }
             request = add_request_headers(request, content_type.as_deref(), metadata);
-            request_json(request).await
+            request_json(&inner.auth, request).await
         })
     }
 
@@ -431,11 +428,10 @@ impl RustHttpClientAsync {
             if let Some(value) = if_none_match {
                 request = request.header("if-none-match", value);
             }
-            request_json(add_request_headers(
-                request,
-                content_type.as_deref(),
-                metadata,
-            ))
+            request_json(
+                &inner.auth,
+                add_request_headers(request, content_type.as_deref(), metadata),
+            )
             .await
         })
     }
@@ -456,7 +452,7 @@ impl RustHttpClientAsync {
             if let Some(range_header) = range_header {
                 request = request.header(RANGE, range_header);
             }
-            let response = checked_response(request).await?;
+            let response = checked_response(&inner.auth, request).await?;
             let headers = headers_to_map(response.headers());
             let body = response.bytes().await.map_err(http_error)?;
             Python::attach(|py| Ok((PyBytes::new(py, &body).unbind(), headers)))
@@ -482,6 +478,7 @@ impl RustHttpClientAsync {
         cancellation: Option<PyRef<'_, RustDownloadCancellation>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.stream_client.clone();
+        let auth = self.inner.auth.clone();
         let url = self.inner.url(&object_path(bucket, key));
         let output = PathBuf::from(output_path);
         let range = range_header.map(str::to_owned);
@@ -494,6 +491,7 @@ impl RustHttpClientAsync {
                 Some(range) => {
                     super::download::asynchronous_range(
                         &client,
+                        &auth,
                         &url,
                         &output,
                         &range,
@@ -504,6 +502,7 @@ impl RustHttpClientAsync {
                 None => {
                     super::download::asynchronous(
                         &client,
+                        &auth,
                         &url,
                         &output,
                         resume,
@@ -587,7 +586,7 @@ impl RustHttpClientAsync {
             if let Some(range_header) = range_header {
                 request = request.header(RANGE, range_header);
             }
-            let response = checked_response(request).await?;
+            let response = checked_response(&inner.auth, request).await?;
             let headers = headers_to_map(response.headers());
             let cache = open_cache_file(cache_path.as_deref()).await;
             let closed = Arc::new(AtomicBool::new(false));
@@ -633,6 +632,7 @@ impl RustHttpClientAsync {
             let writer = RustObjectWriterAsync {
                 state: Arc::new(Mutex::new(AsyncWriterState {
                     client: inner.stream_client.clone(),
+                    auth: inner.auth.clone(),
                     url,
                     content_type,
                     file: Some(file),
@@ -655,7 +655,11 @@ impl RustHttpClientAsync {
         py: Python<'py>,
         request: reqwest::RequestBuilder,
     ) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, request_json(request))
+        let auth = self.inner.auth.clone();
+        pyo3_async_runtimes::tokio::future_into_py(
+            py,
+            async move { request_json(&auth, request).await },
+        )
     }
 
     fn request_empty<'py>(
@@ -663,8 +667,9 @@ impl RustHttpClientAsync {
         py: Python<'py>,
         request: reqwest::RequestBuilder,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let auth = self.inner.auth.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            checked_response(request).await?;
+            checked_response(&auth, request).await?;
             Ok(())
         })
     }
@@ -790,7 +795,7 @@ impl RustObjectWriterAsync {
             if let Some(content_type) = state.content_type.as_deref() {
                 request = request.header(CONTENT_TYPE, content_type);
             }
-            let result = request_json(request).await?;
+            let result = request_json(&state.auth, request).await?;
 
             state.file.take();
             state.cache.take();
@@ -835,13 +840,16 @@ impl Drop for RustObjectWriterAsync {
     }
 }
 
-async fn request_json(request: reqwest::RequestBuilder) -> PyResult<String> {
-    let response = checked_response(request).await?;
+async fn request_json(auth: &AsyncAuth, request: reqwest::RequestBuilder) -> PyResult<String> {
+    let response = checked_response(auth, request).await?;
     response.text().await.map_err(http_error)
 }
 
-async fn checked_response(request: reqwest::RequestBuilder) -> PyResult<reqwest::Response> {
-    let response = request.send().await.map_err(http_error)?;
+async fn checked_response(
+    auth: &AsyncAuth,
+    request: reqwest::RequestBuilder,
+) -> PyResult<reqwest::Response> {
+    let response = auth.send(request).await?;
     let status = response.status();
     if !status.is_success() {
         return Err(http_status_error(status.as_u16()));

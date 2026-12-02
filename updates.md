@@ -1,3 +1,9 @@
+# Version 0.12.0
+
+- Add AWS-compatible STS AssumeRole and path-style S3 access with temporary SigV4 credentials, expiration checks, and scoped session policies.
+- Enable STS-only deployments with `--sts-config`. Use `--auth-enabled true` to run the authenticated legacy API alongside STS.
+- Allow provisioning roles to create specific buckets through S3 with `s3:CreateBucket`.
+
 # Version 0.11.3
 
 - Disable Rust symbol stripping on macOS to fix native extension imports rejected by macOS 27 due to misaligned LINKEDIT string pools.

@@ -102,10 +102,11 @@ Server CLI 参数：
 - `--log-level`：日志级别或 `tracing_subscriber` 过滤 directive，默认 `info`
 - `--max-upload-size`：上传 body 最大字节数，在流式接收过程中执行；默认 `0` 表示不限制
 - `--max-concurrent-uploads`：同时流式写盘的上传请求数上限，默认 `16`
-- `--auth-enabled <true|false>`：显式开启或关闭鉴权，默认 `false`
+- `--auth-enabled <true|false>`：要求旧接口使用 Bearer 和 HMAC 鉴权，默认 `false`
 - `--service-token`：内部 `/s3` API 使用的 Bearer Token，默认为空
 - `--user-auth-secret`：只读 `/api/object` API 使用的 HMAC 密钥，默认为空
 - `--object-auth-cookie`：浏览器访问令牌的 Cookie 名称，默认 `alocals3-auth-cookie`
+- `--sts-config`：启用 AWS 兼容 STS 和路径式 S3 的 JSON 配置文件
 - `--version`：输出 server 版本号和作者信息
 
 环境变量：
@@ -115,23 +116,26 @@ Server CLI 参数：
 - `ALOCALS3_LOG_LEVEL`：默认 `info`
 - `ALOCALS3_MAX_UPLOAD_SIZE`：默认 `0`
 - `ALOCALS3_MAX_CONCURRENT_UPLOADS`：默认 `16`
-- `ALOCALS3_AUTH_ENABLED`：鉴权开关，默认 `false`；命令行参数优先
+- `ALOCALS3_AUTH_ENABLED`：旧接口鉴权开关，默认 `false`，命令行参数优先
 - `ALOCALS3_SERVICE_TOKEN`：开启鉴权后 `/s3` 所需的 Bearer Token
 - `ALOCALS3_USER_AUTH_SECRET`：用于校验 `/api/object` Lauraycs 访问令牌的 HMAC 密钥
 - `ALOCALS3_OBJECT_AUTH_COOKIE`：访问令牌 Cookie 名称，默认 `alocals3-auth-cookie`
+- `ALOCALS3_STS_CONFIG`：STS 配置文件路径
 
 ### 鉴权机制
 
-鉴权状态由 `--auth-enabled <true|false>`（或 `ALOCALS3_AUTH_ENABLED`）显式控制，
-不再通过密钥是否为空隐式开启：
+服务端根据 `--sts-config` 与 `--auth-enabled`（或 `ALOCALS3_AUTH_ENABLED`）
+选择鉴权模式。
 
 - 设置 `--auth-enabled true` 后，`/s3` 要求
   `Authorization: Bearer <service-token>`，`/api/object/{bucket}/{key}` 要求有效的
   HMAC 用户令牌。此时 `--service-token` 和 `--user-auth-secret` 都是必填项，任一
   为空时服务端会拒绝启动。
-- 设置 `--auth-enabled false`（默认值）后，两类 API 均可匿名访问。即使已经配置
-  Token 或密钥，也会在重新开启鉴权前保持忽略状态。
-- `/healthz` 不需要鉴权。
+- 未配置 STS 时，`--auth-enabled false`（默认值）保留旧接口的匿名访问行为。
+- 配置 STS 时，`--auth-enabled false` 会进入纯 STS 模式。服务端只注册 AWS
+  兼容 API，默认关闭旧版 `/s3*`、`/api/object/*` 和 `/metrics` 接口。需要并行
+  提供旧接口时，设置 `--auth-enabled true` 并提供两项旧接口密钥。
+- `/healthz` 和 `/readyz` 在各模式下都可用。
 
 开关与密钥都可以直接通过命令行参数设置：
 
@@ -232,6 +236,143 @@ target/release/alocals3-server \
 日志输出到 stderr。常用级别包括 `debug`、`info`、`warn`、`error`；也支持完整 `EnvFilter` directive，例如 `warn,alocals3_server=debug`。
 
 PUT 请求体会直接流式写入临时文件，同时增量计算 MD5 和 SHA-256，因此内存占用不会随对象大小增长。上传完成后先同步文件并原子移动到内容寻址目录，再提交数据库元数据。`--max-concurrent-uploads` 限制同时进行的上传流数量，`--max-upload-size` 对固定长度和 chunked 请求都会在流式接收过程中生效。
+
+### 通过 STS 获取 S3 临时凭证
+
+Web Service 沿用现有用户鉴权，按用户的项目权限生成会话策略，再用独立的服务账号
+调用 `AssumeRole`。授权后，Web Service 返回临时凭证、S3 endpoint 和 region。
+客户端使用这些凭证直接执行 S3 对象操作，Web Service 只参与签发。
+
+使用 `--sts-config /path/to/sts.json` 启动纯 STS 模式。如果环境变量
+`ALOCALS3_AUTH_ENABLED` 已设为 `true`，则显式传入 `--auth-enabled false`。
+请限制配置文件的读取权限，
+部署时通过 HTTPS 传输凭证和请求。
+`session_signing_key` 使用 32 个随机字节的无填充 base64url 编码。服务账号使用
+独立生成的 32–128 个可打印 ASCII 字符作为密钥。Web Service 只需要服务账号的
+AccessKeyId 和 SecretAccessKey。
+
+```json
+{
+  "region": "us-east-1",
+  "session_signing_key": "<32 个随机字节的无填充 base64url 编码>",
+  "service_accounts": [
+    {
+      "access_key_id": "AKIAEXAMPLE012345678",
+      "secret_access_key": "<单独生成的服务账号密钥>"
+    }
+  ],
+  "roles": [
+    {
+      "arn": "arn:aws:iam::123456789012:role/storage-broker",
+      "trusted_access_key_ids": ["AKIAEXAMPLE012345678"],
+      "max_session_duration": 3600,
+      "policy": {
+        "Version": "2012-10-17",
+        "Statement": [
+          {
+            "Effect": "Allow",
+            "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+            "Resource": "arn:aws:s3:::simulation/projects/*"
+          },
+          {
+            "Effect": "Allow",
+            "Action": "s3:ListBucket",
+            "Resource": "arn:aws:s3:::simulation",
+            "Condition": {"StringLike": {"s3:prefix": "projects/*"}}
+          }
+        ]
+      }
+    }
+  ]
+}
+```
+
+```python
+import json
+import os
+
+import boto3
+from botocore.config import Config
+
+endpoint = "https://s3.example.com"
+region = "us-east-1"
+sts = boto3.client(
+    "sts", endpoint_url=endpoint, region_name=region,
+    aws_access_key_id=os.environ["WEB_STS_ACCESS_KEY_ID"],
+    aws_secret_access_key=os.environ["WEB_STS_SECRET_ACCESS_KEY"],
+)
+# Web Service 根据已验证的用户权限生成前缀和操作范围。
+policy = {"Version": "2012-10-17", "Statement": [{
+    "Effect": "Allow",
+    "Action": ["s3:GetObject", "s3:PutObject"],
+    "Resource": "arn:aws:s3:::simulation/projects/project-123/*",
+}]}
+result = sts.assume_role(
+    RoleArn="arn:aws:iam::123456789012:role/storage-broker",
+    RoleSessionName="project-123",
+    DurationSeconds=900,
+    Policy=json.dumps(policy),
+)
+
+# API 客户端使用 Web Service 返回的 result["Credentials"]。
+credentials = result["Credentials"]
+s3 = boto3.client(
+    "s3", endpoint_url=endpoint, region_name=region,
+    aws_access_key_id=credentials["AccessKeyId"],
+    aws_secret_access_key=credentials["SecretAccessKey"],
+    aws_session_token=credentials["SessionToken"],
+    config=Config(
+        signature_version="s3v4",
+        s3={"addressing_style": "path"},
+        request_checksum_calculation="when_required",
+        response_checksum_validation="when_required",
+    ),
+)
+s3.put_object(Bucket="simulation", Key="projects/project-123/result.bin", Body=b"result")
+```
+
+新部署可以为单独的桶创建角色授予 `s3:CreateBucket`，资源指定精确的桶 ARN，例如
+`arn:aws:s3:::simulation`。使用该角色的临时凭证创建桶。在 `us-east-1` 可直接
+调用 `s3.create_bucket(Bucket="simulation")`。其他区域需传入
+`CreateBucketConfiguration={"LocationConstraint": region}`，且区域须与服务端配置一致。
+对象访问会话可以继续只包含读写和列举权限。
+
+- STS 接受 SigV4 签名的 AWS Query `POST /` 请求，支持
+  `AssumeRole` 和版本 `2011-06-15`。角色 ARN 由本地配置定义。有效期至少
+  900 秒，且不能超过角色上限。角色上限默认 3600 秒，最高可设为 43200 秒。
+  省略有效期时取 3600 秒与角色上限中的较小值。可选的内联会话策略最多
+  2048 个 UTF-8 字节。
+- 授权同时检查角色策略和已提供的会话策略。每份策略中，显式 Deny 优先。
+  支持版本 `2012-10-17`、单条或多条语句，及 `s3:GetObject`、
+  `s3:PutObject`、`s3:DeleteObject`、`s3:ListBucket` 和 `s3:CreateBucket`。资源使用精确的桶 ARN
+  或对象键，对象键末尾可以用 `*` 表示前缀。列表可使用单个 `s3:prefix`
+  条件，操作符为 `StringEquals` 或 `StringLike`，后者支持字面值及末尾
+  `*`。列表 Deny 会拒绝相交的前缀，包括可能泄露被拒绝对象名的父前缀。
+  服务会拒绝动作通配符、策略变量、`Not*`、Principal、其他条件、托管策略
+  ARN、ExternalId、标签和 MFA 等未支持的策略语义或 STS 参数。
+- 受信任的运行时角色可显式开启 `internal_service_access`，通过请求头 SigV4 使用
+  alocals3 的内部 JSON、分片和管理协议。该权限独立于 AWS S3 角色策略，属于
+  服务端管理权限，应配置独立服务账号，并且该角色拒绝内联会话策略。原生 SDK
+  使用 `ALOCALS3_STS_ACCESS_KEY_ID`、`ALOCALS3_STS_SECRET_ACCESS_KEY`、
+  `ALOCALS3_STS_ROLE_ARN` 和 `ALOCALS3_STS_REGION` 启用 STS。
+- 路径式 S3 支持 `GetObject`（含 Range）、`HeadObject`、`PutObject`、
+  `DeleteObject`、`CopyObject`、`ListObjectsV2` 和 `CreateBucket`。复制需要对源对象有读取权限、
+  对目标有写入权限。SigV4 请求头或预签名 URL 必须携带会话令牌，预签名
+  URL 也随会话到期失效。临时凭证不能继续申请角色或调用旧版接口。
+- 已知长度的普通请求体可使用 `put_object` 流式上传。AWS chunked/trailer
+  上传、分片上传、删除桶、版本管理、ACL、标签和多对象删除会被拒绝。
+  boto3 的 `upload_file` 可能自动切换到分片上传。SDK 需启用路径式寻址，
+  反向代理需保留签名覆盖的 Host、URI 和查询串。`s3`、`s3-admin`、
+  `s3-multipart`、`s3-uploads`、`api`、`healthz`、`readyz` 和 `metrics`
+  是服务端路由保留的桶名。
+- 验证同一批凭证的副本需配置相同并同步时钟。配置一致时，重启不会使凭证
+  失效。所有副本载入新配置后，轮换签发密钥或服务账号密钥、撤销服务账号
+  的角色信任、修改角色策略都会使受影响的会话失效。Web Service 的单个用户
+  权限变更在下次签发时生效。已发会话在有效期内仍可使用，除非相关服务
+  配置变更使其失效。
+
+协议参考 [AWS AssumeRole](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html)
+和 [S3 SigV4 预签名请求](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-query-string-auth.html)。
 
 ## 存储布局
 
